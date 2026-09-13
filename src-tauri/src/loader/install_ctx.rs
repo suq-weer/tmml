@@ -1,12 +1,18 @@
 //! 加载器安装上下文：一次「原版已下载、待装加载器」的全部本地路径与信息。
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use tauri::AppHandle;
 
 use crate::downloader::{
+    core::{DownloadPhase, PhaseProgress},
     deserializer::VersionContent,
-    minecraft::{DownloadPhase, PhaseProgress},
 };
 
 pub struct InstallContext {
@@ -26,6 +32,10 @@ pub struct InstallContext {
     pub app: AppHandle,
     /// 进度事件使用的版本号（与下载 Toast 的 versionId 一致）
     pub version_id: String,
+    /// 本次安装的唯一标识（＝实例目录名），用于区分多实例并发的进度与取消
+    pub install_id: String,
+    /// 取消标志，贯穿加载器安装全过程
+    pub cancel: Arc<AtomicBool>,
 }
 
 impl InstallContext {
@@ -38,6 +48,19 @@ impl InstallContext {
         &self.base.id
     }
 
+    /// 本次安装是否已被取消
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// 取消则返回错误；供各安装阶段作为检查点使用
+    pub fn check_cancel(&self) -> anyhow::Result<()> {
+        if self.is_cancelled() {
+            anyhow::bail!("安装已取消");
+        }
+        Ok(())
+    }
+
     /// 构造一个加载器安装阶段的进度上报器，复用原版下载的进度事件格式
     pub(crate) fn progress(
         &self,
@@ -48,6 +71,7 @@ impl InstallContext {
         PhaseProgress::new(
             self.app.clone(),
             self.version_id.clone(),
+            self.install_id.clone(),
             phase,
             count,
             bytes_total,

@@ -7,8 +7,8 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
 
-use crate::downloader::minecraft::DownloadPhase;
-use crate::loader::download::{download_file, sha1_hex_file};
+use crate::downloader::core::DownloadPhase;
+use crate::loader::download::{download_to_file, sha1_hex_file};
 use crate::loader::InstallContext;
 
 /// Modrinth 单条版本记录（仅取用所需字段）
@@ -23,8 +23,6 @@ pub struct ModrinthVersion {
     pub game_versions: Vec<String>,
     pub loaders: Vec<String>,
     pub files: Vec<ModrinthFile>,
-    #[serde(default)]
-    pub dependencies: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -73,6 +71,7 @@ fn pick_version(versions: &[ModrinthVersion]) -> Option<&ModrinthVersion> {
 
 /// 下载适配指定 MC 版本的 Fabric API，落盘到 mods_dir；返回文件名
 pub async fn install_fabric_api(minecraft_version: &str, ctx: &InstallContext) -> Result<String> {
+    ctx.check_cancel()?;
     let versions = query_versions(minecraft_version).await?;
     let chosen = pick_version(&versions).ok_or_else(|| {
         anyhow::anyhow!(
@@ -93,10 +92,10 @@ pub async fn install_fabric_api(minecraft_version: &str, ctx: &InstallContext) -
     let sha1 = file.hashes.get("sha1").map(String::as_str);
 
     let progress = ctx.progress(DownloadPhase::LoaderFabricApi, 1, file.size);
-    download_file(&file.url, &dest, sha1, Some(&progress)).await?;
+    download_to_file(&file.url, &dest, sha1, Some(&progress), Some(&ctx.cancel)).await?;
     progress.emit(String::new(), 0, 0, 0, true, false);
 
-    let computed = sha1_hex_file(&dest)?;
+    let computed = sha1_hex_file(&dest).await?;
     if let Some(expected) = sha1 {
         if !computed.eq_ignore_ascii_case(expected) {
             bail!("Fabric API 下载后哈希不一致");

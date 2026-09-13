@@ -135,13 +135,43 @@ export function destroy_session(id: number) {
     delete latestState[id];
 }
 
-/** 点击 Dock 胶囊展开/切换：更新活跃时间并立即置顶（展开前先排位） */
+/**
+ * 点击 Dock 胶囊展开/切换：更新活跃时间并立即置顶（展开前先排位）。
+ * 保留以兼容既有调用；灵动岛新流程使用 expand_session。
+ */
 export function focus_session(id: number) {
     const target = sessions.value.find((s) => s.id === id);
     if (!target) return;
     target.lastActive = Date.now();
     reorder_recent();
     expandedId.value = id;
+}
+
+/**
+ * 展开会话（灵动岛胶囊形变为守护进程面板）。
+ * 仅设置展开目标、**不重排** Dock：保证「点击后其余胶囊排序不变」，
+ * 也让「最顶大胶囊被展开后其余胶囊全部变小」这一视觉契约成立。
+ */
+export function expand_session(id: number) {
+    if (!sessions.value.some((s) => s.id === id)) return;
+    expandedId.value = id;
+}
+
+/**
+ * 收起（面板形变回胶囊）时置顶：刷新活跃时间并重排，使其成为 sessions[0]，
+ * 从而「所有胶囊变小、把最顶位置让给它」；最后清空展开目标。
+ */
+export function promote_on_collapse(id: number) {
+    promote_session(id);
+    if (expandedId.value === id) expandedId.value = null;
+}
+
+/** 仅置顶（刷新活跃时间并重排），不改动展开目标；供切换时把旧守护进程移交到首位 */
+export function promote_session(id: number) {
+    const target = sessions.value.find((s) => s.id === id);
+    if (!target) return;
+    target.lastActive = Date.now();
+    reorder_recent();
 }
 
 export function collapse() {
@@ -234,6 +264,39 @@ export function dispose_session_events() {
     events_initialized = false;
 }
 
+// ---- 展示辅助（胶囊与守护进程面板共用，保证文案/样式判定一致） ----
+
+/**
+ * Dock 胶囊的槽位角色（由灵动岛宿主在形变期间指派）：
+ * - normal：正常可见；hold：展开/切换期间留下的空白占位（锁宽且不可见）；
+ * - land：形变落点（不可见、无过渡，恒等于最终布局矩形，供精确测量）。
+ */
+export type PillRole = 'normal' | 'hold' | 'land';
+
+export function status_text(s: RunningStatus): string {
+    switch (s) {
+        case 'running': return '运行中';
+        case 'launching': return '启动中';
+        case 'error': return '启动失败';
+        default: return '已停止';
+    }
+}
+
+/** 是否已结束（正常/异常退出或启动失败）：此时面板右上角只提供「销毁面板」 */
+export function is_terminal(s: RunningStatus): boolean {
+    return s === 'exited' || s === 'error';
+}
+
+export function status_class(s: RunningStatus): string {
+    if (is_terminal(s)) return s === 'error' ? 'st-error' : 'st-exited';
+    return s === 'running' ? 'st-running' : 'st-launching';
+}
+
+export function pill_dot_class(s: RunningStatus): string {
+    if (is_terminal(s)) return 'dot-exited';
+    return s === 'running' ? 'dot-running' : 'dot-launching';
+}
+
 export function useRunningStore() {
     return {
         sessions,
@@ -245,6 +308,9 @@ export function useRunningStore() {
         launch_backend,
         demo_session,
         focus_session,
+        expand_session,
+        promote_on_collapse,
+        promote_session,
         reorder_recent,
         collapse,
         stop_session,

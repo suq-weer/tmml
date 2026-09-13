@@ -13,7 +13,7 @@ pub mod maven;
 pub mod neoforge;
 pub mod patch;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 pub use install_ctx::InstallContext;
@@ -74,6 +74,17 @@ pub async fn install_loader(
     with_fabric_api: bool,
     ctx: &InstallContext,
 ) -> Result<()> {
+    ctx.check_cancel()?;
+
+    // Fabric API 只适用于 Fabric 加载器：其它加载器带此标志属于调用方错误，
+    // 直接拒绝而非静默忽略。
+    if with_fabric_api && kind != LoaderKind::Fabric {
+        bail!("Fabric API 仅适用于 Fabric 加载器");
+    }
+
+    // 先生成补丁（NeoForge 的 processor 需要临时目录），再清理临时目录。
+    // 注意：`patch` 是 Result，刻意延迟到清理之后才解包，保证无论补丁生成成败
+    // 都会清理 `.loader-tmp`。请勿提前加 `?`，否则失败时会残留临时目录。
     let patch = match kind {
         LoaderKind::NeoForge => neoforge::install(minecraft_version, loader_version, ctx).await,
         LoaderKind::Fabric => {
@@ -88,10 +99,11 @@ pub async fn install_loader(
     }
     let patch = patch?;
 
+    ctx.check_cancel()?;
     let merged = patch::merge(&ctx.base, &patch);
     let (_, _) = patch::persist(&ctx.game_dir, &ctx.base.id, &ctx.base, &merged)?;
 
-    if with_fabric_api && kind == LoaderKind::Fabric {
+    if with_fabric_api {
         fabric::api::install_fabric_api(minecraft_version, ctx).await?;
     }
 

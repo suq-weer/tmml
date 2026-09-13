@@ -48,6 +48,12 @@ export interface ToastPayload {
     message?: string;
     kind?: string;
     versionId?: string;
+    /** 本次安装的唯一标识（＝实例目录名），用于区分同版本的多个实例 */
+    installId?: string;
+    /** 本次安装的加载器类型（"fabric"/"neoforge"；纯净原版为空） */
+    loaderKind?: string;
+    /** 是否会追加 Fabric API（仅 Fabric 生效） */
+    withFabricApi?: boolean;
 }
 
 export interface FileProgress {
@@ -68,6 +74,11 @@ export interface DownloadPhaseState {
 
 export interface DownloadToastState {
     versionId: string;
+    installId: string;
+    /** 加载器类型（null 表示纯净原版），用于决定展示哪些加载器阶段 */
+    loaderKind: string | null;
+    /** 是否追加 Fabric API（决定是否展示 loaderFabricApi 阶段） */
+    withFabricApi: boolean;
     level: ToastLevel;
     title: string;
     message?: string;
@@ -89,6 +100,7 @@ export interface ToastItem extends ToastPayload {
 
 export interface DownloadProgressPayload {
     versionId: string;
+    installId: string;
     phase: DownloadPhase;
     name: string;
     index: number;
@@ -126,6 +138,9 @@ function create_download_state(payload: ToastPayload): DownloadToastState {
     for (const p of ALL_PHASES) phases[p] = empty_phase(p);
     return {
         versionId: payload.versionId ?? '',
+        installId: payload.installId ?? payload.versionId ?? '',
+        loaderKind: payload.loaderKind ?? null,
+        withFabricApi: payload.withFabricApi ?? false,
         level: payload.level,
         title: payload.title,
         message: payload.message,
@@ -140,15 +155,27 @@ function create_download_state(payload: ToastPayload): DownloadToastState {
     };
 }
 
-function find_active_download(versionId?: string) {
-    return toasts.value.find((t) => t.kind === 'download' && t.versionId === versionId && !t.download?.finished)
-        ?? notifications.value.find((n) => n.kind === 'download' && n.versionId === versionId && !n.download?.finished);
+/** 下载会话匹配键：优先 installId（同版本多实例可区分），回退 versionId */
+function download_key(installId?: string, versionId?: string): string {
+    return installId ?? versionId ?? '';
 }
 
-function find_download(versionId?: string) {
-    return find_active_download(versionId)
-        ?? toasts.value.find((t) => t.kind === 'download' && t.versionId === versionId)
-        ?? notifications.value.find((n) => n.kind === 'download' && n.versionId === versionId);
+function item_key(item: ToastItem): string {
+    return item.installId ?? item.download?.installId ?? item.versionId ?? '';
+}
+
+function find_active_download(installId?: string, versionId?: string) {
+    const key = download_key(installId, versionId);
+    const match = (t: ToastItem) => t.kind === 'download' && item_key(t) === key && !t.download?.finished;
+    return toasts.value.find(match) ?? notifications.value.find(match);
+}
+
+function find_download(installId?: string, versionId?: string) {
+    const key = download_key(installId, versionId);
+    const match = (t: ToastItem) => t.kind === 'download' && item_key(t) === key;
+    return find_active_download(installId, versionId)
+        ?? toasts.value.find(match)
+        ?? notifications.value.find(match);
 }
 
 function schedule_dismiss(id: number, ms: number) {
@@ -166,14 +193,15 @@ function upsert_download(payload: ToastPayload) {
             timestamp: Date.now(),
             kind: 'download',
             versionId: payload.versionId,
+            installId: payload.installId,
             download: create_download_state(payload),
         };
         toasts.value.push(item);
         notifications.value.unshift(item);
         return;
     }
-    // 结束（成功/失败/取消）：只更新"进行中"的同版本条目
-    const active = find_active_download(payload.versionId);
+    // 结束（成功/失败/取消）：只更新"进行中"的同实例条目
+    const active = find_active_download(payload.installId, payload.versionId);
     if (active && active.download) {
         active.level = payload.level;
         active.title = payload.title;
@@ -194,6 +222,7 @@ function upsert_download(payload: ToastPayload) {
         timestamp: Date.now(),
         kind: 'download',
         versionId: payload.versionId,
+        installId: payload.installId,
         download: create_download_state(payload),
     };
     item.download!.finished = true;
@@ -218,9 +247,10 @@ function pushToast(payload: ToastPayload) {
 }
 
 function applyProgress(p: DownloadProgressPayload) {
-    const item = find_download(p.versionId);
+    const item = find_download(p.installId, p.versionId);
     if (!item?.download) return;
     const d = item.download;
+    d.installId = p.installId;
     d.phase = p.phase;
     d.index = p.index;
     d.count = p.count;
@@ -292,7 +322,9 @@ function handleDownloadProgress(p: DownloadProgressPayload) {
 
 function cancel_if_downloading(item: ToastItem | undefined) {
     if (item?.kind === 'download' && item.download && !item.download.finished) {
-        invoke('cancel_minecraft_download', { versionId: item.versionId })
+        // 按 installId 取消：同版本多实例互不干扰；老事件回退 versionId
+        const installId = item.installId ?? item.download.installId ?? item.versionId;
+        invoke('cancel_minecraft_download', { installId })
             .catch((e) => console.error('取消下载失败:', e));
     }
 }

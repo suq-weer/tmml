@@ -63,12 +63,16 @@ async fn append_libraries(
             continue;
         }
         let artifact = repo_artifact(lib)?;
-        let path =
-            crate::loader::download::ensure_artifact(&artifact, &ctx.libraries_dir, Some(progress))
-                .await?;
+        let path = crate::loader::download::ensure_artifact(
+            &artifact,
+            &ctx.libraries_dir,
+            Some(progress),
+            Some(&ctx.cancel),
+        )
+        .await?;
         let sha1 = match &lib.sha1 {
             Some(s) => s.clone(),
-            None => sha1_hex_file(&path)?,
+            None => sha1_hex_file(&path).await?,
         };
         let size = match lib.size {
             Some(s) => s,
@@ -116,10 +120,14 @@ async fn append_maven_library(
         sha1: None,
         size: None,
     };
-    let path =
-        crate::loader::download::ensure_artifact(&artifact, &ctx.libraries_dir, Some(progress))
-            .await?;
-    let sha1 = sha1_hex_file(&path)?;
+    let path = crate::loader::download::ensure_artifact(
+        &artifact,
+        &ctx.libraries_dir,
+        Some(progress),
+        Some(&ctx.cancel),
+    )
+    .await?;
+    let sha1 = sha1_hex_file(&path).await?;
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     libraries.push(OnceLibraries {
         name: maven_name.to_string(),
@@ -146,6 +154,7 @@ pub async fn build_patch(
     if ctx.base.main_class != CLIENT_MAIN {
         bail!("Fabric 只能安装到纯净原版上（当前入口不是 net.minecraft.client.main.Main）");
     }
+    ctx.check_cancel()?;
 
     let meta_progress = ctx.progress(DownloadPhase::LoaderInstaller, 1, 0);
     let meta = fetch_launch_meta(minecraft_version, loader_version).await?;

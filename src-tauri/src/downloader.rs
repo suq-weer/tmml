@@ -1,3 +1,4 @@
+pub mod core;
 pub mod deserializer;
 pub mod minecraft;
 pub mod net;

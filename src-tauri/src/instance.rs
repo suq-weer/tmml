@@ -85,6 +85,18 @@ fn instance_config_file(dir_name: &str) -> Result<PathBuf> {
         .join("tmml_instance.json"))
 }
 
+/// 读取已存在实例配置文件中的 created_at（不存在/解析失败返回 None）
+fn load_existing_created_at(dir_name: &str) -> Option<String> {
+    let path = instance_config_file(dir_name).ok()?;
+    if !path.exists() {
+        return None;
+    }
+    let data = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<InstanceInfo>(&data)
+        .ok()
+        .map(|info| info.created_at)
+}
+
 /// 将注册表中的 path（形如 `versions/<dir>`）归一化为目录名，非法/越界返回 None
 fn dir_of_path(path: &str) -> Option<String> {
     path.strip_prefix("versions/")
@@ -130,16 +142,19 @@ pub fn create(
     dir_name: &str,
 ) -> Result<InstanceInfo> {
     let mut registry = load_registry()?;
-    let now = OffsetDateTime::now_utc().to_string();
 
     let instance_name = name.unwrap_or_else(|| version_id.to_string());
     let config = merge_with_defaults(config.unwrap_or_default(), defaults);
+
+    // 重装同名实例时保留原始创建时间，避免被刷新为当前时间
+    let created_at = load_existing_created_at(dir_name)
+        .unwrap_or_else(|| OffsetDateTime::now_utc().to_string());
     let info = InstanceInfo {
         id: dir_name.to_string(),
         version_id: version_id.to_string(),
         name: instance_name.clone(),
         path: format!("versions/{}", dir_name),
-        created_at: now.clone(),
+        created_at: created_at.clone(),
         config,
     };
 
@@ -156,7 +171,7 @@ pub fn create(
         version_id: version_id.to_string(),
         name: instance_name,
         path: format!("versions/{}", dir_name),
-        created_at: now,
+        created_at,
     };
     match registry.iter_mut().find(|i| i.id == entry.id) {
         Some(existing) => *existing = entry,

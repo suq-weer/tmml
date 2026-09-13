@@ -14,18 +14,37 @@ const LOADER_PHASES = new Set<DownloadPhase>([
     'loaderFabricApi',
 ]);
 
-/** 加载器阶段仅在开始安装加载器后才展示，避免纯净版下载时出现永远转圈的行 */
-const loader_started = computed(() =>
-    ALL_PHASES.some((p) => {
-        if (!LOADER_PHASES.has(p)) return false;
+/**
+ * 某个阶段是否应展示。
+ *
+ * 加载器阶段由「开始事件携带的 loaderKind」直接决定，因此选好加载器后即可在下载原版的
+ * 同时列出后续安装流程，不必等加载器阶段产生进度；并按加载器类型精确过滤：
+ * NeoForge 不展示 Fabric API 阶段、Fabric 不展示处理器阶段，避免出现永远转圈的无意义行。
+ */
+function phase_visible(p: DownloadPhase): boolean {
+    if (!LOADER_PHASES.has(p)) return true; // 原版阶段恒展示
+
+    const kind = props.state.loaderKind;
+    // 兜底：事件未携带加载器信息时，退化为「按该阶段是否已有进度」判断
+    if (!kind) {
         const ps = props.state.phases[p];
         return ps.totalFiles > 0 || ps.finished;
-    }),
-);
+    }
 
-const visible_phases = computed(() =>
-    ALL_PHASES.filter((p) => !LOADER_PHASES.has(p) || loader_started.value),
-);
+    switch (p) {
+        case 'loaderInstaller':
+        case 'loaderLibraries':
+            return true;
+        case 'loaderProcessors':
+            return kind === 'neoforge';
+        case 'loaderFabricApi':
+            return kind === 'fabric' && props.state.withFabricApi;
+        default:
+            return false;
+    }
+}
+
+const visible_phases = computed(() => ALL_PHASES.filter(phase_visible));
 
 function phase_percent(ps: DownloadPhaseState): number {
     if (ps.totalFiles === 0) return 0;
@@ -74,9 +93,9 @@ function basename(path: string): string {
 
 .phase-row {
     display: flex;
-    align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+    align-items: flex-start;
     margin: 6px 0;
 }
 

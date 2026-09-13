@@ -1,197 +1,441 @@
 <script lang="ts" setup>
-import "@mdui/icons/stop.js";
-import "@mdui/icons/close.js";
-import "@mdui/icons/keyboard-arrow-down.js";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import RunningDaemonPanel from "./running/RunningDaemonPanel.vue";
+import RunningPill from "./running/RunningPill.vue";
 import {
-  nextTick,
-  onBeforeUnmount,
-  onMounted,
-  reactive,
-  ref,
-  watch,
-} from "vue";
-import MCIcon from "../assets/mc_icon.png";
-import { renderLogLine } from "../libs/logfmt";
+  EASE_EMPHASIZED,
+  EASE_STANDARD,
+  applyGeom,
+  createGhost,
+  geomKeyframes,
+  geomOfEl,
+  layoutRectOf,
+  prefersReducedMotion,
+  rectOfEl,
+  waitFrames,
+  type IslandGeom,
+  type IslandRect,
+} from "../libs/island_morph";
 import {
-  RunningSession,
-  RunningStatus,
-  init_session_events,
   dispose_session_events,
+  init_session_events,
+  promote_session,
   useRunningStore,
+  type PillRole,
+  type RunningSession,
 } from "../libs/running";
 
+/**
+ * 灵动岛宿主：把「Dock 胶囊」与「守护进程面板」编排成同一连续体。
+ *
+ * 关键约定
+ * - Dock 胶囊在形变期间以「槽位角色」参与布局：
+ *   normal 正常可见 / hold 空白占位（锁宽不可见）/ land 形变落点（不可见、无过渡，恒等于最终矩形）。
+ *   于是被点胶囊不会播放离场残影，面板也能从它的矩形无缝生长；其余胶囊由
+ *   `<transition-group>` 的 dock-move 缓动让位，绝不「突然变化」。
+ * - 展开：被点胶囊留占位 → 面板从它的矩形生长 → 完成后占位收窄消失，下一个胶囊接替变大。
+ * - 切换：被点胶囊展开 ∥ 原守护进程（面板克隆出的幽灵层）收缩成置顶大胶囊，两段并行；
+ *   两者都完成后，被点胶囊的占位才收窄消失。
+ * - 层级：遮罩(2300) < Dock(2400) < 面板(2500) < 幽灵层(2550) < 共享图标(2600)。
+ * - 展开不重排（排序不变）；收起时把该会话置顶，其余胶囊全部变小并缓动避让。
+ */
 const {
   sessions,
   expandedId,
   dockClearance,
   logsBySid,
-  focus_session,
-  collapse,
+  expand_session,
+  promote_on_collapse,
+  collapse: collapse_store,
   stop_session,
   destroy_session,
 } = useRunningStore();
 
-// ---- 几何常量（与 CSS 中 dock 位置保持一致） ----
+// ---- 几何常量（与样式保持一致） ----
 const PANEL_MARGIN = 14;
-const DOCK_BOTTOM = 18; // .run-dock bottom
+const DOCK_BOTTOM = 18;
 const FAB_H = 56;
 const PANEL_INSET_BOTTOM = DOCK_BOTTOM + FAB_H + 16;
 const PANEL_RADIUS = 28;
 const TOAST_MAX_W = 360;
 
+const OPEN_MS = 420;
+const CLOSE_MS = 380;
+const SWITCH_OUT_MS = 260;
+const SWITCH_IN_MS = 340;
+/** 形变「落定」时的交叉淡化时长：抹平主体与落点胶囊之间的投影 / 内容差异 */
+const LAND_FADE_MS = 120;
+
+type Phase = "closed" | "opening" | "open" | "switching" | "closing";
+
+/** 一次「胶囊 → 面板」交接所需的起点信息 */
+interface Handoff {
+  id: number;
+  geom: IslandGeom;
+  color: string;
+  icon: IslandRect | null;
+  iconSrc: string;
+}
+
 const vp = reactive({ w: window.innerWidth, h: window.innerHeight });
-const overlayOn = ref(false);
-const contentSession = ref<RunningSession | null>(null);
-/** 置顶/重排瞬间临时关闭 Dock FLIP，保证按最终布局测量胶囊 rect */
-const dockFreeze = ref(false);
+const phase = ref<Phase>("closed");
+/** 由面板代表（脱离 / 占位）的会话 id */
+const panelId = ref<number | null>(null);
+/** 面板当前展示的会话 id（切换时晚于 panelId 更新） */
+const contentId = ref<number | null>(null);
+/** 以「空白占位」留在 Dock 中的会话 id（展开/切换进行中） */
+const holdId = ref<number | null>(null);
+/** 占位胶囊锁定的宽度（px）：形变期间 Dock 布局不跳 */
+const holdWidth = ref<number | null>(null);
+/** 以「落点」身份参与布局的会话 id（不可见、无过渡，供精确测量终点） */
+const landId = ref<number | null>(null);
+/** 已经脱离 Dock 的会话 id（其占位收窄消失后才移除） */
+const detachedId = ref<number | null>(null);
+const pendingOrigin = ref<Handoff | null>(null);
+const floatIcon = ref<string | null>(null);
+/** 并行切换时承载「正在收缩的旧守护进程」的幽灵层是否挂载 */
+const ghostActive = ref(false);
 
 const backdropEl = ref<HTMLElement | null>(null);
 const panelEl = ref<HTMLElement | null>(null);
 const innerEl = ref<HTMLElement | null>(null);
-const logAreaEl = ref<HTMLElement | null>(null);
+const floatEl = ref<HTMLElement | null>(null);
 const dockMeasEl = ref<HTMLElement | null>(null);
-const pillEls = new Map<number, HTMLElement>();
+const ghostHostEl = ref<HTMLElement | null>(null);
 
 let panelAnim: Animation | null = null;
+let innerAnim: Animation | null = null;
+let iconAnim: Animation | null = null;
 let backdropAnim: Animation | null = null;
+let ghostAnim: Animation | null = null;
+let ghostInnerAnim: Animation | null = null;
+/** 遮罩的逻辑终值（跨元素重建复用，避免取消动画时透明度回弹） */
+let backdropValue = 0;
 
-function cancelAllAnims() {
-  panelAnim?.cancel();
-  panelAnim = null;
-  backdropAnim?.cancel();
-  backdropAnim = null;
-  const p = panelEl.value;
-  if (p) {
-    p.style.transform = "";
-    p.style.borderRadius = `${PANEL_RADIUS}px`;
-    p.style.opacity = "1";
-    p.style.transition = "";
-  }
-  const bd = backdropEl.value;
-  if (bd) {
-    bd.style.opacity = "1";
-    bd.style.transition = "";
-  }
+const active = computed(() => phase.value !== "closed");
+const contentSession = computed(
+  () => sessions.value.find((s) => s.id === contentId.value) ?? null,
+);
+const logs = computed(() =>
+  contentId.value == null ? [] : (logsBySid[contentId.value] ?? []),
+);
+/** Dock 中实际渲染的胶囊：已脱离的会话不再渲染（其占位此刻才收窄消失） */
+const dockList = computed(() =>
+  detachedId.value == null
+    ? sessions.value
+    : sessions.value.filter((s) => s.id !== detachedId.value),
+);
+/**
+ * 最顶（大）胶囊 = 首个「非占位」胶囊。
+ * 正在展开为面板的胶囊只留下空白占位、不占据大胶囊身份，
+ * 因此它后面的第一个胶囊会接替变大 —— 修复「第二个胶囊不变大」。
+ */
+const topId = computed(
+  () => dockList.value.find((s) => s.id !== holdId.value)?.id ?? null,
+);
+/** 槽位角色：占位 / 落点 / 正常 */
+function pillRoleOf(id: number): PillRole {
+  if (id === landId.value) return "land";
+  if (id === holdId.value) return "hold";
+  return "normal";
 }
 
-function setPillRef(id: number, el: unknown) {
-  if (el) pillEls.set(id, el as HTMLElement);
-  else pillEls.delete(id);
-}
+const reduced = () => prefersReducedMotion();
 
 function sessionById(id: number) {
   return sessions.value.find((s) => s.id === id);
 }
 
-function currentPanelRect() {
+function panelGeom(): IslandGeom {
   return {
     left: PANEL_MARGIN,
     top: PANEL_MARGIN,
-    width: vp.w - PANEL_MARGIN * 2,
-    height: vp.h - PANEL_MARGIN - PANEL_INSET_BOTTOM,
+    width: Math.max(320, vp.w - PANEL_MARGIN * 2),
+    height: Math.max(260, vp.h - PANEL_MARGIN - PANEL_INSET_BOTTOM),
+    radius: PANEL_RADIUS,
   };
 }
 
-function pillRectOf(id: number) {
-  const el = pillEls.get(id);
+function pillElOf(id: number): HTMLElement | null {
+  return (
+    dockMeasEl.value?.querySelector<HTMLElement>(
+      `.run-pill[data-sid="${id}"]`,
+    ) ?? null
+  );
+}
+
+/**
+ * 量取一次交接的起点 / 落点：胶囊矩形 / 圆角 / 背景色 / 内部图标矩形。
+ * ignoreTransform=true 时改用「忽略 transform 的布局矩形」——
+ * 落点胶囊虽已用 !important 屏蔽 FLIP 位移，这里再加一层保险。
+ */
+function captureHandoff(id: number, ignoreTransform = false): Handoff | null {
+  const el = pillElOf(id);
   if (!el) return null;
-  const r = el.getBoundingClientRect();
-  return { left: r.left, top: r.top, width: r.width, height: r.height };
+  const rect = ignoreTransform ? layoutRectOf(el) : rectOfEl(el);
+  if (!rect) return null;
+  const iconEl = el.querySelector<HTMLImageElement>(".pill-icon");
+  return {
+    id,
+    geom: { ...rect, radius: rect.height / 2 },
+    color: getComputedStyle(el).backgroundColor,
+    icon: ignoreTransform ? layoutRectOf(iconEl) : rectOfEl(iconEl),
+    iconSrc: iconEl?.src ?? "",
+  };
 }
 
-/** 将「按最终几何定位的面板」映射到 target 矩形的 transform */
-function morphTo(target: {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-}) {
-  const pr = currentPanelRect();
-  const sx = target.width / pr.width;
-  const sy = target.height / pr.height;
-  const dx = target.left + target.width / 2 - (pr.left + pr.width / 2);
-  const dy = target.top + target.height / 2 - (pr.top + pr.height / 2);
-  return `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`;
+function cancelAnims() {
+  panelAnim?.cancel();
+  panelAnim = null;
+  innerAnim?.cancel();
+  innerAnim = null;
+  iconAnim?.cancel();
+  iconAnim = null;
 }
 
-function waitFrames(n = 1): Promise<void> {
-  return new Promise((resolve) => {
-    let left = n;
-    const step = () => {
-      if (left <= 0) resolve();
-      else {
-        left--;
-        requestAnimationFrame(step);
-      }
-    };
-    requestAnimationFrame(step);
-  });
+function cancelBackdrop() {
+  backdropAnim?.cancel();
+  backdropAnim = null;
 }
 
-/** 面板挂载后：先同步到起始态（避免闪现），再返回 */
-async function mountPanel(
-  startTransform: string | null,
-  startRadius: number,
-  startOpacity: number,
-) {
-  overlayOn.value = true;
+// ---- 落点量取：必须取「终态布局」，否则会横向漂移 ----
+
+/**
+ * 量取「过渡全部结束」后的行宽。
+ *
+ * 形变期间总有**一颗**胶囊在做尺寸过渡：原本置顶的大胶囊要让位变小（去 extended）。
+ * 胶囊行是居中的，行宽在过渡中持续变化 → 行首胶囊（正是落点胶囊）会横向漂移，
+ * 直接量「此刻」的矩形，形变终点就会停在胶囊最终位置的左侧（实测约 67px，半个胶囊宽）。
+ * 做法：克隆整行 + 禁用过渡读一次 —— 此时读到的是过渡结束后的布局，读完立即丢弃克隆体。
+ */
+function settledRowWidth(): number | null {
+  const row = dockRowEl();
+  const parent = row?.parentElement;
+  if (!row || !parent) return null;
+  const clone = row.cloneNode(true) as HTMLElement;
+  clone.classList.add("dock-measure");
+  clone.style.position = "absolute";
+  clone.style.left = "0";
+  clone.style.top = "0";
+  clone.style.visibility = "hidden";
+  clone.style.pointerEvents = "none";
+  parent.appendChild(clone);
+  const w = clone.getBoundingClientRect().width;
+  clone.remove();
+  return w;
+}
+
+/**
+ * 量取「落点胶囊」的交接信息：颜色 / 图标用当前值，几何改用终态布局的矩形。
+ * 落点胶囊恒为行首（置顶大胶囊），它的局部位移不变，于是
+ * `漂移量 = (当前行宽 - 终态行宽) / 2`（行居中，宽度差对称摊到两侧）。
+ */
+function captureLandHandoff(id: number): Handoff | null {
+  const h = captureHandoff(id, true);
+  if (!h) return null;
+  const row = dockRowEl();
+  const settled = settledRowWidth();
+  if (!row || settled == null) return h;
+  const drift = (row.getBoundingClientRect().width - settled) / 2;
+  if (Math.abs(drift) < 0.5) return h;
+  return {
+    ...h,
+    geom: { ...h.geom, left: h.geom.left + drift },
+    icon: h.icon ? { ...h.icon, left: h.icon.left + drift } : null,
+  };
+}
+
+// ---- Dock 宽度冻结：位移播完前不收紧容器，否则会把还在动的胶囊裁掉 ----
+
+/** 无位移可等时的兜底时长（> dock-move 的 0.3s） */
+const DOCK_SETTLE_FALLBACK_MS = 600;
+let dockReleaseTimer: number | undefined;
+
+function dockRowEl(): HTMLElement | null {
+  return (
+    dockMeasEl.value?.querySelector<HTMLElement>(".run-dock-row") ?? null
+  );
+}
+
+/** 交还宽度：此刻胶囊已就位，容器收紧不产生视觉变化 */
+function releaseDockWidth() {
+  const row = dockRowEl();
+  row?.removeEventListener("transitionend", onDockTransitionEnd);
+  if (row) row.style.minWidth = "";
+  if (dockReleaseTimer !== undefined) {
+    window.clearTimeout(dockReleaseTimer);
+    dockReleaseTimer = undefined;
+  }
+}
+
+function armDockRelease(delay: number) {
+  if (dockReleaseTimer !== undefined) window.clearTimeout(dockReleaseTimer);
+  dockReleaseTimer = window.setTimeout(() => {
+    dockReleaseTimer = undefined;
+    releaseDockWidth();
+  }, delay);
+}
+
+/** 每收到一次位移结束就再宽限一点，等「最后一个」胶囊停下才交还宽度 */
+function onDockTransitionEnd(e: TransitionEvent) {
+  if (e.propertyName !== "transform") return;
+  armDockRelease(120);
+}
+
+/**
+ * 冻结 Dock 当前宽度（min-width）。
+ * DOM 更新会让容器盒子**瞬间**变窄，而胶囊此刻还在播放 dock-move 位移 ——
+ * 盒子收窄就会把它们裁到视口外。这里先把宽度锁在旧值，等所有位移播完
+ * 再交还给内容自适应（那时胶囊已经就位，收紧不可见）。
+ */
+function freezeDockWidth() {
+  const row = dockRowEl();
+  if (!row) return;
+  const w = row.getBoundingClientRect().width;
+  if (w <= 0) return;
+  row.style.minWidth = `${w}px`;
+  row.removeEventListener("transitionend", onDockTransitionEnd);
+  row.addEventListener("transitionend", onDockTransitionEnd);
+  armDockRelease(DOCK_SETTLE_FALLBACK_MS);
+}
+
+// ---- 幽灵层：并行切换时承载「正在收缩的旧守护进程」 ----
+
+/** 移除幽灵层并回收其动画（幂等） */
+function clearGhost() {
+  ghostAnim?.cancel();
+  ghostAnim = null;
+  ghostInnerAnim?.cancel();
+  ghostInnerAnim = null;
+  ghostHostEl.value?.replaceChildren();
+  ghostActive.value = false;
+}
+
+/**
+ * 把当前面板克隆成幽灵层：几何 / 圆角 / 背景色与面板完全一致，
+ * 因此它可以在同一帧里无缝接管「旧守护进程」的外观，
+ * 而真实面板被就地重塑为新会话（不会闪现旧内容）。
+ */
+async function mountGhost(
+  source: HTMLElement,
+  geom: IslandGeom,
+  color: string,
+): Promise<HTMLElement | null> {
+  ghostActive.value = true;
   await nextTick();
+  const host = ghostHostEl.value;
+  if (!host) return null;
+  const ghost = createGhost(source, geom, color, 2550);
+  host.replaceChildren(ghost);
+  return ghost;
+}
+
+/** 收敛到静态终态：写行内样式后再取消动画，避免 forwards 残留覆盖后续 resize */
+function settlePanel(g: IslandGeom, color: string, innerOpacity: number) {
   const p = panelEl.value;
+  const inner = innerEl.value;
   if (p) {
     p.style.transition = "none";
-    p.style.transform = startTransform ?? "none";
-    p.style.borderRadius = `${startRadius}px`;
-    p.style.opacity = String(startOpacity);
+    p.style.visibility = "";
+    p.style.opacity = "1";
+    p.style.backgroundColor = color;
+    applyGeom(p, g);
   }
-  if (backdropEl.value) {
-    backdropEl.value.style.transition = "none";
-    backdropEl.value.style.opacity = String(startOpacity);
+  if (inner) {
+    inner.style.transition = "none";
+    inner.style.opacity = String(innerOpacity);
   }
-  await waitFrames(2);
+  cancelAnims();
+  floatIcon.value = null;
 }
 
-/** 面板可见后，跑一段 WAAPI，结束后收敛 inline 状态 */
-function animatePanel(
-  keyframes: Keyframe[],
-  opts: KeyframeAnimationOptions,
-): Promise<void> {
-  const p = panelEl.value;
-  if (!p) return Promise.resolve();
-  panelAnim = p.animate(keyframes, { ...opts, fill: "forwards" });
-  return panelAnim.finished
-    .then(() => {
-      p.style.opacity = "1";
-      p.style.transform = "";
-      p.style.borderRadius = `${PANEL_RADIUS}px`;
-    })
-    .catch(() => undefined);
+/**
+ * 在「不产生绘制」的前提下量取终态：临时切到终态 → 强制布局读取头像与表面色 → 切回起点。
+ * 由于中间不 await，浏览器不会绘制中间态。
+ */
+function measureFinal(
+  p: HTMLElement,
+  final: IslandGeom,
+  restore: IslandGeom,
+  restoreColor: string,
+) {
+  applyGeom(p, final);
+  p.style.visibility = "hidden";
+  p.style.backgroundColor = "";
+  const avatar = rectOfEl(p.querySelector(".island-avatar"));
+  const color = getComputedStyle(p).backgroundColor;
+  p.style.visibility = "";
+  p.style.backgroundColor = restoreColor;
+  applyGeom(p, restore);
+  void p.offsetWidth;
+  return { avatar, color };
 }
 
-function animateBackdrop(opacity: number, duration = 240) {
+/**
+ * 遮罩淡入/淡出。
+ * 每段动画结束后把终值固化到行内并取消动画，避免后续 cancel 造成透明度回弹。
+ */
+function backdropFade(target: number, duration: number) {
   const bd = backdropEl.value;
-  if (!bd) return Promise.resolve();
-  backdropAnim = bd.animate(
-    [{ opacity: bd.style.opacity || "0" }, { opacity }],
-    { duration, easing: "ease-out", fill: "forwards" },
-  );
-  return backdropAnim.finished
+  if (!bd) return;
+  bd.style.opacity = String(backdropValue); // 固化上一段终值
+  cancelBackdrop();
+  backdropValue = target;
+  if (duration <= 0) {
+    bd.style.opacity = String(target);
+    return;
+  }
+  const from = getComputedStyle(bd).opacity;
+  const anim = bd.animate([{ opacity: from }, { opacity: target }], {
+    duration,
+    easing: EASE_STANDARD,
+    fill: "forwards",
+  });
+  backdropAnim = anim;
+  anim.finished
     .then(() => {
-      bd.style.opacity = String(opacity);
-      bd.style.transition = "";
+      if (backdropAnim !== anim) return;
+      bd.style.opacity = String(target);
+      anim.cancel();
+      backdropAnim = null;
     })
     .catch(() => undefined);
 }
 
-function setInner(opacity: number, delay = 0, duration = 220) {
-  if (innerEl.value) {
-    innerEl.value.style.transition = `opacity ${duration}ms ease ${delay}ms`;
-    innerEl.value.style.opacity = String(opacity);
-  }
+/**
+ * 形变「落定」的收尾：让形变主体淡出。
+ *
+ * 动画播到终点时，主体（面板 / 幽灵）与落点胶囊的几何、颜色已完全一致，但仍有差异会在
+ * 交接瞬间「啪」一下：主体带的是面板的大投影（`0 24px 48px`），而胶囊是小投影；同时胶囊
+ * 还有图标与文字（主体的内容早已淡出）。此时胶囊就压在主体正下方，让主体淡出即可把这两处
+ * 差异交叉淡化掉 —— 直接移除主体就会看到明显的闪烁。
+ */
+async function fadeOutBody(el: HTMLElement | null, duration: number) {
+  if (!el || duration <= 0) return;
+  const anim = el.animate([{ opacity: "1" }, { opacity: "0" }], {
+    duration,
+    easing: EASE_STANDARD,
+    fill: "forwards",
+  });
+  await anim.finished.catch(() => undefined);
 }
 
-// 日志/状态全部由 running.ts 订阅的后端事件驱动，此处不再有模拟内容。
+/** 挂载共享图标并把它预置到起点矩形（供随后与面板并行的形变） */
+async function prepareFloatIcon(
+  src: string,
+  from: IslandRect,
+  radius: number,
+): Promise<HTMLElement | null> {
+  if (!src) return null;
+  floatIcon.value = src;
+  await nextTick();
+  const el = floatEl.value;
+  if (!el) return null;
+  applyGeom(el, { ...from, radius });
+  return el;
+}
 
-// ---- 动画操作串行队列：保证展开/切换/收起不并发，避免状态互相踩踏 ----
+// ---- 动画操作串行队列：展开 / 切换 / 收起不并发，避免状态互踩 ----
 let opTail: Promise<void> = Promise.resolve();
 
 function enqueueOp(fn: () => Promise<void>): void {
@@ -199,232 +443,470 @@ function enqueueOp(fn: () => Promise<void>): void {
   opTail = run.catch(() => undefined);
 }
 
-// ---- 展开 / 收起 / 切换 ----
-async function openFresh(session: RunningSession) {
-  // 串行队列内执行；若期间目标已变化则放弃本次
-  if (expandedId.value !== session.id) return;
-  cancelAllAnims();
-  contentSession.value = session;
-  setInner(0, 0, 0);
-  if (!overlayOn.value) {
-    // 无遮罩：整层淡入 + 轻微缩放
-    await mountPanel(null, PANEL_RADIUS, 0);
-    animateBackdrop(1, 260);
-    await animatePanel(
-      [
-        { transform: "scale(.94) translateY(2vh)", opacity: 0, offset: 0 },
-        { transform: "scale(1) translateY(0)", opacity: 1, offset: 1 },
-      ],
-      { duration: 320, easing: "cubic-bezier(.32,.72,.24,1)" },
-    );
-  } else {
-    // 已在展开态：直接切换为新的会话内容
-    await waitFrames(1);
-    const p = panelEl.value;
-    if (p) {
-      panelAnim = p.animate(
-        [
-          { transform: "scale(.98)", opacity: 0.6, offset: 0 },
-          { transform: "scale(1)", opacity: 1, offset: 1 },
-        ],
-        {
-          duration: 240,
-          easing: "cubic-bezier(.32,.72,.24,1)",
-          fill: "forwards",
-        },
-      );
-    }
-  }
-  setInner(1, 30);
-}
+/**
+ * 形变代次：每次形变开始时自增，`resetInstant()` 也会自增。
+ * 形变在每个 await 之后比对代次，过期就静默退出 —— 否则被兜底收起打断的形变
+ * 会在末尾把 phase 又写回 "open"，留下「有遮罩、无面板」的悬空状态。
+ */
+let opEpoch = 0;
 
-async function openFromPill(session: RunningSession) {
-  if (expandedId.value !== session.id) return;
-  cancelAllAnims();
-  contentSession.value = session;
-  setInner(0, 0, 0);
-  // 置顶刚发生：等待 Dock 按最终布局渲染后再测量（dockFreeze 由 onPillClick 定时解除）
-  if (dockFreeze.value) {
-    await nextTick();
-    await waitFrames(2);
-  }
-  const rect = pillRectOf(session.id) ?? currentPanelRect();
-  await mountPanel(morphTo(rect), rect.height / 2, 0);
-  animateBackdrop(1, 320);
-  await animatePanel(
-    [
-      {
-        transform: morphTo(rect),
-        borderRadius: `${rect.height / 2}px`,
-        opacity: 0.4,
-        offset: 0,
-      },
-      {
-        transform: "none",
-        borderRadius: `${PANEL_RADIUS}px`,
-        opacity: 1,
-        offset: 1,
-      },
-    ],
-    { duration: 400, easing: "cubic-bezier(.32,.72,.24,1)" },
-  );
-  setInner(1, 30);
-}
+// ---- 展开：胶囊本体生长为守护进程面板 ----
+async function playOpen(s: RunningSession, handoff: Handoff | null) {
+  const epoch = ++opEpoch;
+  phase.value = "opening";
+  panelId.value = s.id;
+  holdId.value = null;
+  holdWidth.value = null;
+  detachedId.value = null;
+  // 无点击起点（从实例列表启动）时，新胶囊**一出现就以「落点」身份参与布局**：
+  // 落点是 visibility:hidden + transform/transition:none !important，
+  // 因此既不会与过渡组的入场动画（opacity/scale）打架，也能直接量到精确的布局矩形；
+  // 否则它会以「可见 + 入场中」的形态停在 Dock 里，直到展开结束被移除时突然消失。
+  landId.value = handoff ? null : s.id;
+  await nextTick();
+  if (epoch !== opEpoch) return;
 
-async function switchTo(session: RunningSession) {
-  if (expandedId.value !== session.id) return;
-  cancelAllAnims();
-  if (dockFreeze.value) {
-    await nextTick();
-    await waitFrames(2);
-  }
-  const rect = pillRectOf(session.id) ?? currentPanelRect();
-  const old = contentSession.value;
   const p = panelEl.value;
-  if (!old || !p) {
-    contentSession.value = session;
-    setInner(1, 20);
+  const inner = innerEl.value;
+  if (!p || !inner) {
+    landId.value = null; // 兜底：别把「落点」身份留在非形变阶段
+    phase.value = "open";
     return;
   }
-  // 1) 当前面板收缩到目标胶囊
-  setInner(0, 0, 120);
-  await animatePanel(
-    [
-      {
-        transform: "none",
-        borderRadius: `${PANEL_RADIUS}px`,
-        opacity: 1,
-        offset: 0,
-      },
-      {
-        transform: morphTo(rect),
-        borderRadius: `${rect.height / 2}px`,
-        opacity: 0.6,
-        offset: 1,
-      },
-    ],
-    { duration: 200, easing: "cubic-bezier(.4,0,.2,1)" },
+
+  cancelAnims();
+  const final = panelGeom();
+  // 先以「终态几何 + 隐藏」挂载，杜绝未定位的中间态被绘制
+  p.style.transition = "none";
+  p.style.visibility = "hidden";
+  p.style.opacity = "1";
+  p.style.backgroundColor = "";
+  applyGeom(p, final);
+  inner.style.transition = "none";
+  inner.style.opacity = "0";
+
+  if (!handoff) {
+    // 胶囊此刻已是「落点」：不可见、无过渡，几何即最终布局矩形
+    handoff = captureHandoff(s.id, true);
+    landId.value = null; // 交回给「占位」接管（两者都不可见，同一帧交接，不会闪现）
+  }
+
+  const start = handoff?.geom ?? { ...final, radius: PANEL_RADIUS };
+  const startColor = handoff?.color ?? "";
+  const startIcon = handoff?.icon ?? null;
+  const startIconSrc = handoff?.iconSrc ?? "";
+
+  // 被点胶囊不脱离 Dock，而是原地变为「空白占位」（不可见、锁定宽度）：
+  // 既不触发过渡组的离场残影，面板也能从它的矩形无缝生长。
+  // 拿不到起点（Dock 里本就没有该胶囊）时不设占位，避免锁成面板宽度。
+  holdId.value = handoff ? s.id : null;
+  holdWidth.value = handoff ? start.width : null;
+  await nextTick();
+  if (epoch !== opEpoch) return;
+
+  p.style.visibility = "";
+  p.style.backgroundColor = startColor;
+  applyGeom(p, start);
+
+  const { avatar, color } = measureFinal(p, final, start, startColor);
+  backdropFade(1, reduced() ? 0 : 320);
+
+  const fe = startIcon
+    ? await prepareFloatIcon(startIconSrc, startIcon, reduced() ? 0 : 4)
+    : null;
+  await waitFrames(1);
+
+  const duration = reduced() ? 160 : OPEN_MS;
+  panelAnim = p.animate(
+    geomKeyframes(start, final, {
+      from: { backgroundColor: startColor || color, opacity: 1 },
+      to: { backgroundColor: color, opacity: 1 },
+    }),
+    { duration, easing: EASE_EMPHASIZED, fill: "forwards" },
   );
-  // 2) 内容换新后重新展开
-  contentSession.value = session;
-  setInner(0, 0, 0);
-  await animatePanel(
+  innerAnim = inner.animate(
     [
-      {
-        transform: morphTo(rect),
-        borderRadius: `${rect.height / 2}px`,
-        opacity: 0.4,
-        offset: 0,
-      },
-      {
-        transform: "none",
-        borderRadius: `${PANEL_RADIUS}px`,
-        opacity: 1,
-        offset: 1,
-      },
+      { opacity: 0, offset: 0 },
+      { opacity: 0, offset: 0.5 },
+      { opacity: 1, offset: 1 },
     ],
-    { duration: 340, easing: "cubic-bezier(.32,.72,.24,1)" },
+    { duration, easing: EASE_STANDARD, fill: "forwards" },
   );
-  setInner(1, 20);
+  if (fe && startIcon && avatar) {
+    iconAnim = fe.animate(
+      [
+        {
+          left: `${startIcon.left}px`,
+          top: `${startIcon.top}px`,
+          width: `${startIcon.width}px`,
+          height: `${startIcon.height}px`,
+          borderRadius: "4px",
+        },
+        {
+          left: `${avatar.left}px`,
+          top: `${avatar.top}px`,
+          width: `${avatar.width}px`,
+          height: `${avatar.height}px`,
+          borderRadius: "12px",
+        },
+      ],
+      { duration, easing: EASE_EMPHASIZED, fill: "forwards" },
+    );
+  }
+
+  await Promise.all([
+    panelAnim.finished.catch(() => undefined),
+    innerAnim.finished.catch(() => undefined),
+    iconAnim?.finished.catch(() => undefined) ?? Promise.resolve(),
+  ]);
+  if (epoch !== opEpoch) return;
+  settlePanel(final, color, 1);
+  phase.value = "open";
+
+  // 展开完成 → 占位收窄消失（此时它已不可见，故无任何残影），
+  // 其余胶囊以 dock-move 缓动收拢，下一个胶囊顺势接替为大胶囊。
+  // 先冻结容器宽度：位移播完前不收紧，否则移动中的胶囊会被裁掉。
+  freezeDockWidth();
+  holdId.value = null;
+  holdWidth.value = null;
+  detachedId.value = s.id;
 }
 
-async function requestCollapse() {
-  if (!overlayOn.value) return;
-  cancelAllAnims();
+// ---- 切换：被点胶囊展开 ∥ 原守护进程收缩成置顶大胶囊（两段并行） ----
+async function playSwitch(s: RunningSession, handoff: Handoff | null) {
+  const p = panelEl.value;
+  const inner = innerEl.value;
+  const oldId = panelId.value;
+  if (!p || !inner || oldId == null || oldId === s.id) return;
+
+  const epoch = ++opEpoch;
+  phase.value = "switching";
+
+  // 1) 先把当前面板（=旧守护进程）克隆成幽灵层：几何 / 颜色与面板一致
+  const final = panelGeom();
+  const from = geomOfEl(p, PANEL_RADIUS) ?? final;
+  const fromColor = getComputedStyle(p).backgroundColor;
+  const fromInnerOpacity = inner.style.opacity || "1";
+  const ghost = await mountGhost(p, from, fromColor);
+  if (epoch !== opEpoch) return; // 幽灵由 resetInstant 负责清理
+  const ghostInner =
+    ghost?.querySelector<HTMLElement>(".island-content") ?? null;
+
+  // 2) 同一帧内重塑真实面板：内容换新 + 变为被点胶囊的形体（旧内容已被幽灵完全遮盖）
+  const start = handoff?.geom ?? from;
+  const startColor = handoff?.color ?? fromColor;
+  const startIcon = handoff?.icon ?? null;
+  const startIconSrc = handoff?.iconSrc ?? "";
+
+  cancelAnims();
+  inner.style.transition = "none";
+  inner.style.opacity = "0";
+  contentId.value = s.id;
+  panelId.value = s.id;
+  // 被点胶囊回到 Dock 作为空白占位；无起点（面板已开时从实例列表直接启动新会话）
+  // 时该会话根本不入 Dock —— 否则它会以可见形态停留到形变结束才被移除。
+  detachedId.value = handoff ? null : s.id;
+  holdId.value = handoff ? s.id : null;
+  holdWidth.value = handoff ? start.width : null;
+  landId.value = oldId; // 旧守护进程作为「置顶大胶囊」，成为形变落点
+  promote_session(oldId); // 置顶：旧守护进程成为第一位，其余胶囊缓动让位
+  await nextTick();
+  if (epoch !== opEpoch) return;
+
+  // 3) 量取落点胶囊的最终矩形（幽灵终点与它像素级重合，故可无缝交接）
+  const landing = captureLandHandoff(oldId);
+  const to = landing?.geom ?? { ...final, radius: PANEL_RADIUS };
+  const toColor = landing?.color ?? fromColor;
+
+  p.style.visibility = "";
+  p.style.backgroundColor = startColor;
+  applyGeom(p, start);
+  const { avatar, color } = measureFinal(p, final, start, startColor);
+
+  const fe = startIcon
+    ? await prepareFloatIcon(startIconSrc, startIcon, reduced() ? 0 : 4)
+    : null;
+  await waitFrames(1);
+
+  const inMs = reduced() ? 160 : SWITCH_IN_MS;
+  const outMs = reduced() ? 120 : SWITCH_OUT_MS;
+
+  cancelAnims();
+  panelAnim = p.animate(
+    geomKeyframes(start, final, {
+      from: { backgroundColor: startColor || color, opacity: 1 },
+      to: { backgroundColor: color, opacity: 1 },
+    }),
+    { duration: inMs, easing: EASE_EMPHASIZED, fill: "forwards" },
+  );
+  innerAnim = inner.animate(
+    [
+      { opacity: 0, offset: 0 },
+      { opacity: 0, offset: 0.5 },
+      { opacity: 1, offset: 1 },
+    ],
+    { duration: inMs, easing: EASE_STANDARD, fill: "forwards" },
+  );
+  if (fe && startIcon && avatar) {
+    iconAnim = fe.animate(
+      [
+        {
+          left: `${startIcon.left}px`,
+          top: `${startIcon.top}px`,
+          width: `${startIcon.width}px`,
+          height: `${startIcon.height}px`,
+          borderRadius: "4px",
+        },
+        {
+          left: `${avatar.left}px`,
+          top: `${avatar.top}px`,
+          width: `${avatar.width}px`,
+          height: `${avatar.height}px`,
+          borderRadius: "12px",
+        },
+      ],
+      { duration: inMs, easing: EASE_EMPHASIZED, fill: "forwards" },
+    );
+  }
+
+  // 4) 幽灵并行收缩成置顶大胶囊（内容先淡出，只留表面收缩，末端与落点胶囊重合）
+  if (ghost) {
+    ghostAnim = ghost.animate(
+      geomKeyframes(from, to, {
+        from: { backgroundColor: fromColor },
+        to: { backgroundColor: toColor },
+      }),
+      { duration: outMs, easing: EASE_STANDARD, fill: "forwards" },
+    );
+  }
+  if (ghostInner) {
+    ghostInnerAnim = ghostInner.animate(
+      [{ opacity: fromInnerOpacity }, { opacity: "0" }],
+      {
+        duration: Math.round(outMs * 0.5),
+        easing: EASE_STANDARD,
+        fill: "forwards",
+      },
+    );
+  }
+
+  // 5) 旧守护进程先落位 → 揭示落点胶囊，再让幽灵淡出（抹平投影与图标文字差异）
+  await (ghostAnim?.finished.catch(() => undefined) ?? Promise.resolve());
+  if (epoch !== opEpoch) return;
+  landId.value = null; // 幽灵终点与落点胶囊重合，因此揭示本身不可见
+  await nextTick();
+  if (epoch !== opEpoch) return;
+  await fadeOutBody(ghost, reduced() ? 0 : LAND_FADE_MS);
+  if (epoch !== opEpoch) return;
+  clearGhost();
+
+  // 6) 新守护进程生长完成后，被点胶囊的占位才收窄消失
+  await Promise.all([
+    panelAnim.finished.catch(() => undefined),
+    innerAnim.finished.catch(() => undefined),
+    iconAnim?.finished.catch(() => undefined) ?? Promise.resolve(),
+  ]);
+  if (epoch !== opEpoch) return;
+  settlePanel(final, color, 1);
+  phase.value = "open";
+  // 两位形变都已完成 → 收窄占位（同样先冻结容器宽度，等位移播完再收紧）
+  freezeDockWidth();
+  holdId.value = null;
+  holdWidth.value = null;
+  detachedId.value = s.id;
+}
+
+// ---- 收起：面板形变回大胶囊并置顶，其余胶囊缓动避让 ----
+async function playClose() {
+  if (phase.value !== "open") return;
   const s = contentSession.value;
   const p = panelEl.value;
-  if (!p) {
-    overlayOn.value = false;
-    contentSession.value = null;
-    collapse();
+  const inner = innerEl.value;
+  if (!s || !p || !inner) {
+    resetInstant();
     return;
   }
-  setInner(0, 0, 120);
-  const rect = s && pillRectOf(s.id) ? pillRectOf(s.id)! : currentPanelRect();
-  // 遮罩同步淡出；面板收缩到胶囊后立即卸载（同一微任务内，无重绘闪烁）
-  animateBackdrop(0, 180);
-  await animatePanel(
-    [
-      {
-        transform: "none",
-        borderRadius: `${PANEL_RADIUS}px`,
-        opacity: 1,
-        offset: 0,
-      },
-      {
-        transform: morphTo(rect),
-        borderRadius: `${rect.height / 2}px`,
-        opacity: 0.5,
-        offset: 1,
-      },
-    ],
-    { duration: 300, easing: "cubic-bezier(.4,0,.2,1)" },
+
+  const epoch = ++opEpoch;
+  cancelAnims();
+  const final = panelGeom();
+  const from = geomOfEl(p, PANEL_RADIUS) ?? final;
+  const fromColor = getComputedStyle(p).backgroundColor;
+  const avatarRect = rectOfEl(p.querySelector(".island-avatar"));
+
+  phase.value = "closing";
+  // 置顶：本会话成为第一位。它不脱离 Dock，而是以「落点胶囊」身份参与布局
+  // （不可见 + 无过渡 + 无 transform）：其余胶囊在同一帧就开始缓动避让，
+  // 宿主又能精确量到它的最终矩形，无需再冻结整行 Dock。
+  detachedId.value = null;
+  holdId.value = null;
+  holdWidth.value = null;
+  landId.value = s.id;
+  promote_on_collapse(s.id);
+  await nextTick();
+  if (epoch !== opEpoch) return;
+
+  const handoff = captureLandHandoff(s.id);
+  const to = handoff?.geom ?? { ...final, radius: PANEL_RADIUS };
+  const toColor = handoff?.color ?? fromColor;
+  const fe =
+    handoff?.icon && avatarRect
+      ? await prepareFloatIcon(handoff.iconSrc, avatarRect, 12)
+      : null;
+  await waitFrames(1);
+
+  const duration = reduced() ? 160 : CLOSE_MS;
+  cancelAnims();
+  panelAnim = p.animate(
+    geomKeyframes(from, to, {
+      from: { backgroundColor: fromColor },
+      to: { backgroundColor: toColor },
+    }),
+    { duration, easing: EASE_STANDARD, fill: "forwards" },
   );
-  overlayOn.value = false;
-  contentSession.value = null;
-  collapse();
+  innerAnim = inner.animate(
+    [{ opacity: inner.style.opacity || "1" }, { opacity: 0 }],
+    { duration: Math.round(duration * 0.6), easing: EASE_STANDARD, fill: "forwards" },
+  );
+  if (fe && handoff?.icon && avatarRect) {
+    iconAnim = fe.animate(
+      [
+        {
+          left: `${avatarRect.left}px`,
+          top: `${avatarRect.top}px`,
+          width: `${avatarRect.width}px`,
+          height: `${avatarRect.height}px`,
+          borderRadius: "12px",
+        },
+        {
+          left: `${handoff.icon.left}px`,
+          top: `${handoff.icon.top}px`,
+          width: `${handoff.icon.width}px`,
+          height: `${handoff.icon.height}px`,
+          borderRadius: "4px",
+        },
+      ],
+      { duration, easing: EASE_STANDARD, fill: "forwards" },
+    );
+  }
+  backdropFade(0, reduced() ? 0 : duration);
+  await Promise.all([
+    panelAnim.finished.catch(() => undefined),
+    innerAnim.finished.catch(() => undefined),
+    iconAnim?.finished.catch(() => undefined) ?? Promise.resolve(),
+  ]);
+
+  if (epoch !== opEpoch) return;
+
+  // 收尾：先揭示落点胶囊（它与面板此刻几何像素级重合，因此揭示本身不可见），
+  // 再让面板淡出，把「面板大投影 + 胶囊图标文字」的差异交叉淡化掉。
+  landId.value = null;
+  await nextTick();
+  if (epoch !== opEpoch) return;
+  await fadeOutBody(p, reduced() ? 0 : LAND_FADE_MS);
+  if (epoch !== opEpoch) return;
+
+  cancelAnims();
+  floatIcon.value = null;
+  panelId.value = null;
+  contentId.value = null;
+  holdId.value = null;
+  holdWidth.value = null;
+  detachedId.value = null;
+  phase.value = "closed";
+}
+
+/** 立即收起（会话被销毁等无法做形变的情况） */
+function resetInstant() {
+  opEpoch += 1; // 让进行中的形变在下一个检查点静默退出
+  cancelAnims();
+  clearGhost();
+  releaseDockWidth();
+  floatIcon.value = null;
+  panelId.value = null;
+  contentId.value = null;
+  holdId.value = null;
+  holdWidth.value = null;
+  landId.value = null;
+  detachedId.value = null;
+  phase.value = "closed";
+  collapse_store();
 }
 
 function queueCollapse() {
-  enqueueOp(() => requestCollapse());
+  enqueueOp(() => playClose());
 }
 
-function scheduleDockUnfreeze() {
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
-      dockFreeze.value = false;
-    });
-  });
-}
-
-function onPillClick(session: RunningSession) {
-  if (expandedId.value === session.id && overlayOn.value) {
+// ---- 交互入口 ----
+function onPillSelect(s: RunningSession) {
+  // 形变过程中不接受新指令，保证状态机不被并发打断
+  if (
+    phase.value === "opening" ||
+    phase.value === "switching" ||
+    phase.value === "closing"
+  ) {
+    return;
+  }
+  if (phase.value === "open" && panelId.value === s.id) {
     queueCollapse();
     return;
   }
-  // 置顶：先冻结 Dock 过渡，等重排后的布局稳定再展开，避免 FLIP 干扰 morph 起点
-  dockFreeze.value = true;
-  scheduleDockUnfreeze();
-  focus_session(session.id);
+  pendingOrigin.value = captureHandoff(s.id);
+  expand_session(s.id);
 }
 
-/** 终止运行中的会话：通知后端杀进程，面板保留，等 exited 事件显示“已停止” */
-function onStop(session: RunningSession) {
-  stop_session(session.id);
+function onStop() {
+  const s = contentSession.value;
+  if (s) stop_session(s.id);
 }
 
-/** terminal 状态（已退出/启动失败）下，右上角只保留“销毁面板” */
-function onDestroy(session: RunningSession) {
-  destroy_session(session.id);
-  overlayOn.value = false;
-  contentSession.value = null;
+function onDestroy() {
+  const s = contentSession.value;
+  if (!s) return;
+  destroy_session(s.id);
+  resetInstant();
 }
 
-// 队列执行时按「当时」状态决定形态：fresh=直接展开；无遮罩=从胶囊展开；有遮罩且目标变化=切换
+/** 队列执行时按「当时」状态决定形态：展开 / 切换 */
 async function driveExpanded(id: number) {
   if (expandedId.value !== id) return;
   const s = sessionById(id);
   if (!s) return;
-  if (s.freshOpen) {
-    s.freshOpen = false;
-    await openFresh(s);
+  const handoff = pendingOrigin.value?.id === id ? pendingOrigin.value : null;
+  pendingOrigin.value = null;
+  if (phase.value === "open") {
+    await playSwitch(s, handoff);
     return;
   }
-  if (!overlayOn.value) await openFromPill(s);
-  else await switchTo(s);
+  if (phase.value !== "closed") return;
+  contentId.value = id;
+  await playOpen(s, handoff);
 }
 
-watch(expandedId, async (nv) => {
+watch(expandedId, (nv) => {
   if (nv == null) return;
   enqueueOp(() => driveExpanded(nv));
 });
 
-// ---- Toast 避让 ----
+/** 面板所代表的会话被销毁（例如外部调用）时立即收起，避免悬空面板 */
+watch(
+  () => (panelId.value == null ? true : !!sessionById(panelId.value)),
+  (alive) => {
+    if (!alive) resetInstant();
+  },
+);
+
+watch(
+  () => logs.value.length,
+  () => {
+    if (phase.value !== "open") return;
+    const area = panelEl.value?.querySelector<HTMLElement>(".log-body");
+    if (area) area.scrollTop = area.scrollHeight;
+  },
+);
+
+// ---- Toast 避让：Dock 可见时始终按实际矩形计算 ----
 function updateDockClearance() {
-  if (overlayOn.value) {
-    dockClearance.value = 0;
-    return;
-  }
   const el = dockMeasEl.value;
   if (!el || sessions.value.length === 0) {
     dockClearance.value = 0;
@@ -432,28 +914,30 @@ function updateDockClearance() {
   }
   const rect = el.getBoundingClientRect();
   const toastLeft = vp.w - 16 - Math.min(TOAST_MAX_W, vp.w - 32);
-  if (rect.right > toastLeft) {
-    dockClearance.value = Math.max(16, vp.h - rect.top + 8);
-  } else {
-    dockClearance.value = 0;
-  }
+  dockClearance.value =
+    rect.right > toastLeft ? Math.max(16, vp.h - rect.top + 8) : 0;
 }
 
 function onResize() {
   vp.w = window.innerWidth;
   vp.h = window.innerHeight;
+  releaseDockWidth(); // 冻结的旧宽度在尺寸变化后已无意义
   updateDockClearance();
+  if (phase.value === "open" && panelEl.value) {
+    const g = panelGeom();
+    applyGeom(panelEl.value, g);
+  }
 }
 
 function onKey(e: KeyboardEvent) {
-  if (e.key === "Escape" && overlayOn.value) queueCollapse();
+  if (e.key === "Escape" && phase.value === "open") queueCollapse();
 }
 
 let dockResizeObs: ResizeObserver | null = null;
 
 function attachDockObserver() {
   if (!dockMeasEl.value) return;
-  if (dockResizeObs) dockResizeObs.disconnect();
+  dockResizeObs?.disconnect();
   dockResizeObs = new ResizeObserver(() => updateDockClearance());
   dockResizeObs.observe(dockMeasEl.value);
 }
@@ -465,10 +949,6 @@ watch(dockMeasEl, () => {
   });
 });
 
-watch(overlayOn, () => {
-  nextTick(() => updateDockClearance());
-});
-
 watch(
   () => sessions.value.length,
   () => {
@@ -476,19 +956,6 @@ watch(
       updateDockClearance();
       attachDockObserver();
     });
-  },
-);
-
-// 日志滚动到底部：当前展开会话的新日志到达时自动跟随
-watch(
-  () => {
-    const s = contentSession.value;
-    return s ? (logsBySid[s.id]?.length ?? 0) : 0;
-  },
-  () => {
-    if (!overlayOn.value) return;
-    const area = logAreaEl.value;
-    if (area) area.scrollTop = area.scrollHeight;
   },
 );
 
@@ -508,215 +975,67 @@ onBeforeUnmount(() => {
   window.removeEventListener("resize", onResize);
   window.removeEventListener("keydown", onKey);
   dockResizeObs?.disconnect();
-  panelAnim?.cancel();
+  cancelAnims();
+  clearGhost();
+  releaseDockWidth();
+  cancelBackdrop();
   dispose_session_events();
 });
-
-// ---- 展示辅助 ----
-function statusText(s: RunningStatus) {
-  switch (s) {
-    case "running":
-      return "运行中";
-    case "launching":
-      return "启动中";
-    case "error":
-      return "启动失败";
-    default:
-      return "已停止";
-  }
-}
-
-/** 是否已结束（正常/异常退出或启动失败）：此时面板右上角只提供“销毁面板” */
-function isTerminal(s: RunningStatus) {
-  return s === "exited" || s === "error";
-}
-
-function statusClass(s: RunningStatus) {
-  if (isTerminal(s)) return s === "error" ? "st-error" : "st-exited";
-  return s === "running" ? "st-running" : "st-launching";
-}
-
-function pillDotClass(s: RunningStatus) {
-  return isTerminal(s)
-    ? "dot-exited"
-    : s === "running"
-      ? "dot-running"
-      : "dot-launching";
-}
-
-function iconOf(session: RunningSession) {
-  return session.instance.icon || MCIcon;
-}
-
-function pad2(n: number) {
-  return String(n).padStart(2, "0");
-}
-
-function fmtElapsed(ms: number) {
-  const sec = Math.max(0, Math.floor(ms / 1000));
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  if (h > 0) return `${h} 时 ${pad2(m)} 分`;
-  return `${pad2(m)} 分 ${pad2(s)} 秒`;
-}
-
-/** 状态末行文案：运行中显示运行时长，结束时展示退出/失败原因 */
-function statusHint(s: RunningSession) {
-  if (s.status === "error") return s.message ?? "启动失败";
-  if (s.status === "exited")
-    return s.message ?? `已退出（代码 ${s.exitCode ?? "?"}）`;
-  if (s.status === "running") return "正在实时捕获游戏日志…";
-  return "正在准备环境并构建启动命令…";
-}
 </script>
 
 <template>
   <div>
-    <!-- 展开态：全窗圆角面板 + 全局遮罩 -->
-    <div v-if="overlayOn" class="island-overlay">
-      <div
-        ref="backdropEl"
-        class="island-backdrop"
-        @click="queueCollapse"
-      ></div>
-      <section
-        ref="panelEl"
-        class="island-panel"
-        :style="{
-          left: PANEL_MARGIN + 'px',
-          top: PANEL_MARGIN + 'px',
-          width: vp.w - PANEL_MARGIN * 2 + 'px',
-          height: vp.h - PANEL_MARGIN - PANEL_INSET_BOTTOM + 'px',
-          borderRadius: PANEL_RADIUS + 'px',
-        }"
-        @click.stop
-      >
-        <div ref="innerEl" class="island-inner">
-          <template v-if="contentSession">
-            <header class="island-head">
-              <img
-                class="island-avatar"
-                :src="iconOf(contentSession)"
-                alt="avatar"
-              />
-              <div class="island-title-wrap">
-                <div class="island-title">
-                  {{ contentSession.instance.name }}
-                </div>
-                <div class="island-sub">
-                  {{ contentSession.instance.versionId }}
-                </div>
-              </div>
-              <span
-                class="status-inner"
-                :class="statusClass(contentSession.status)"
-              >
-                <span class="status-dot"></span>
-                {{ statusText(contentSession.status) }}
-              </span>
-              <div class="island-actions">
-                <template v-if="isTerminal(contentSession.status)">
-                  <mdui-button-icon
-                    title="销毁面板"
-                    @click="onDestroy(contentSession)"
-                  >
-                    <mdui-icon-close></mdui-icon-close>
-                  </mdui-button-icon>
-                </template>
-                <template v-else>
-                  <mdui-button-icon title="收起为胶囊" @click="queueCollapse">
-                    <mdui-icon-keyboard-arrow-down></mdui-icon-keyboard-arrow-down>
-                  </mdui-button-icon>
-                  <mdui-button-icon
-                    title="结束会话"
-                    @click="onStop(contentSession)"
-                  >
-                    <mdui-icon-stop></mdui-icon-stop>
-                  </mdui-button-icon>
-                </template>
-              </div>
-            </header>
+    <!-- 遮罩：点击外部收起 -->
+    <div
+      v-if="active"
+      ref="backdropEl"
+      class="island-backdrop"
+      @click="queueCollapse"
+    ></div>
 
-            <div class="island-stats">
-              <div class="stat">
-                <div class="stat-num">{{ contentSession.pid ?? "—" }}</div>
-                <div class="stat-label">进程 PID</div>
-              </div>
-              <div class="stat">
-                <div class="stat-num">
-                  {{
-                    contentSession.status === "running"
-                      ? "存活"
-                      : (contentSession.exitCode ?? "—")
-                  }}
-                </div>
-                <div class="stat-label">退出代码</div>
-              </div>
-              <div class="stat">
-                <div class="stat-num">
-                  {{ fmtElapsed(Date.now() - contentSession.launchedAt) }}
-                </div>
-                <div class="stat-label">已运行</div>
-              </div>
-            </div>
+    <!-- 守护进程面板：胶囊形变的终点，层级高于 Dock，杜绝「从背后弹出」 -->
+    <section
+      v-if="active && contentSession"
+      ref="panelEl"
+      class="island-panel"
+      @click.stop
+    >
+      <div ref="innerEl" class="island-content">
+        <RunningDaemonPanel
+          :session="contentSession"
+          :logs="logs"
+          @collapse="queueCollapse"
+          @stop="onStop"
+          @destroy="onDestroy"
+        />
+      </div>
+    </section>
 
-            <div class="island-log">
-              <div class="log-head">
-                <span>守护监视 · 运行日志</span>
-                <span class="log-head-sub">{{
-                  statusHint(contentSession)
-                }}</span>
-              </div>
-              <div ref="logAreaEl" class="log-body">
-                <p
-                  v-for="(line, i) in logsBySid[contentSession.id] ?? []"
-                  :key="i"
-                  class="log-line"
-                >
-                  <code v-html="renderLogLine(line.text, line.kind)" />
-                </p>
-                <p
-                  v-if="(logsBySid[contentSession.id] ?? []).length === 0"
-                  class="log-empty"
-                >
-                  暂无输出，等待会话数据…
-                </p>
-              </div>
-            </div>
-          </template>
-        </div>
-      </section>
-    </div>
+    <!-- 共享图标：在胶囊图标与面板头像之间飞行衔接 -->
+    <img
+      v-if="floatIcon"
+      ref="floatEl"
+      class="island-float-icon"
+      :src="floatIcon"
+      alt=""
+    />
 
-    <!-- 收缩态：底部居中的 FAB 胶囊群 -->
+    <!-- 幽灵层：并行切换时承载「正在收缩的旧守护进程」，层级压过面板 -->
+    <div v-if="ghostActive" ref="ghostHostEl" class="island-ghost-host"></div>
+
+    <!-- Dock：胶囊群 -->
     <div v-if="sessions.length" class="run-dock">
       <div ref="dockMeasEl" class="run-dock-wrap">
-        <transition-group
-          name="dock"
-          tag="div"
-          :class="['run-dock-row', { 'dock-frozen': dockFreeze }]"
-        >
-          <mdui-fab
-            v-for="(s, i) in sessions"
+        <transition-group name="dock" tag="div" class="run-dock-row">
+          <RunningPill
+            v-for="s in dockList"
             :key="s.id"
-            :ref="(el: unknown) => setPillRef(s.id, el)"
-            :extended="i === 0"
-            :class="{ 'is-active': expandedId === s.id && overlayOn }"
-            class="run-pill"
-            @click="onPillClick(s)"
-          >
-            <img slot="icon" class="pill-icon" :src="iconOf(s)" alt="icon" />
-            <template v-if="i === 0">
-              <span class="pill-label">
-                <span class="pill-name">{{ s.instance.name }}</span>
-                <span class="pill-status">
-                  <span class="pill-dot" :class="pillDotClass(s.status)"></span>
-                  {{ statusText(s.status) }}
-                </span>
-              </span>
-            </template>
-          </mdui-fab>
+            :session="s"
+            :extended="s.id === topId"
+            :role="pillRoleOf(s.id)"
+            :hold-width="s.id === holdId ? holdWidth : null"
+            @select="onPillSelect(s)"
+          />
         </transition-group>
       </div>
     </div>
@@ -724,231 +1043,51 @@ function statusHint(s: RunningSession) {
 </template>
 
 <style scoped>
-.island-overlay {
+/* 遮罩与面板：刻意分层 —— 遮罩不得压住 Dock，面板必须压在 Dock 之上 */
+.island-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 2200;
-  pointer-events: none;
-}
-
-.island-backdrop {
-  position: absolute;
-  inset: 0;
+  z-index: 2300;
   background: rgba(var(--mdui-color-scrim), 0.45);
   opacity: 0;
-  pointer-events: auto;
 }
 
 .island-panel {
-  position: absolute;
+  position: fixed;
+  z-index: 2500;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: rgb(var(--mdui-color-surface-container));
-  color: rgb(var(--mdui-color-on-surface));
-  box-shadow: 0 24px 48px rgba(var(--mdui-color-scrim), 0.35);
-  pointer-events: auto;
+  /* 基础态不可见：只有形变流程显式写 opacity/visibility 后才会露出，避免首帧闪现 */
   opacity: 0;
-  will-change: transform, border-radius, opacity;
-  transform-origin: center;
+  color: rgb(var(--mdui-color-on-surface));
+  background: rgb(var(--mdui-color-surface-container));
+  box-shadow: 0 24px 48px rgba(var(--mdui-color-scrim), 0.35);
+  will-change: left, top, width, height, border-radius, background-color;
 }
 
-.island-inner {
-  flex: 1;
+.island-content {
   display: flex;
   flex-direction: column;
+  height: 100%;
   min-height: 0;
-  padding: 14px 22px 16px;
-  opacity: 1;
 }
 
-.island-head {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding-bottom: 14px;
-  border-bottom: 1px solid rgb(var(--mdui-color-outline-variant));
-}
-
-.island-avatar {
-  width: 52px;
-  height: 52px;
-  border-radius: var(--mdui-shape-corner-medium);
+.island-float-icon {
+  position: fixed;
+  z-index: 2600;
   object-fit: cover;
   image-rendering: pixelated;
-  flex-shrink: 0;
+  pointer-events: none;
+  will-change: left, top, width, height, border-radius;
 }
 
-.island-title-wrap {
-  flex: 1;
-  min-width: 0;
-}
-
-.island-title {
-  font-size: 22px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.island-sub {
-  font-size: 13px;
-  color: rgb(var(--mdui-color-on-surface-variant));
-}
-
-.island-actions {
-  display: flex;
-  gap: 4px;
-  margin-left: 4px;
-}
-
-.status-inner {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
-.st-running {
-  color: rgb(var(--mdui-color-tertiary));
-}
-
-.st-launching {
-  color: rgb(var(--mdui-color-secondary));
-}
-
-.st-exited {
-  color: rgb(var(--mdui-color-on-surface-variant));
-}
-
-.st-error {
-  color: rgb(var(--mdui-color-error));
-}
-
-.st-running .status-dot {
-  background: rgb(var(--mdui-color-tertiary));
-}
-
-.st-launching .status-dot {
-  background: rgb(var(--mdui-color-secondary));
-  animation: dock-blink 0.7s ease-in-out infinite;
-}
-
-.st-exited .status-dot {
-  background: rgb(var(--mdui-color-outline));
-}
-
-.st-error .status-dot {
-  background: rgb(var(--mdui-color-error));
-  animation: dock-blink 0.7s ease-in-out infinite;
-}
-
-.island-stats {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  padding: 16px 0;
-}
-
-.stat {
-  background: rgb(var(--mdui-color-surface-container-high));
-  border: 1px solid rgb(var(--mdui-color-outline-variant));
-  border-radius: var(--mdui-shape-corner-medium);
-  padding: 12px 16px;
-}
-
-.stat-num {
-  font-size: 20px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
-.stat-label {
-  font-size: 12px;
-  margin-top: 2px;
-  color: rgb(var(--mdui-color-on-surface-variant));
-}
-
-.island-log {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  background: rgb(var(--mdui-color-surface-container-low));
-  border: 1px solid rgb(var(--mdui-color-outline-variant));
-  border-radius: var(--mdui-shape-corner-medium);
-  overflow: hidden;
-}
-
-.log-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  font-weight: 600;
-  font-size: 13px;
-  padding: 8px 14px;
-  border-bottom: 1px solid rgb(var(--mdui-color-outline-variant));
-}
-
-.log-head-sub {
-  font-weight: 400;
-  font-size: 12px;
-  color: rgb(var(--mdui-color-on-surface-variant));
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.log-body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 6px 14px 12px;
-  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
-  font-size: 12.5px;
-  line-height: 1.65;
-}
-
-.log-line {
-  margin: 0;
-  color: rgb(var(--mdui-color-on-surface-variant));
-  word-break: break-word;
-}
-
-.log-empty {
-  margin: 0;
-  color: rgb(var(--mdui-color-on-surface-variant));
-  opacity: 0.6;
-  font-style: italic;
-}
-
-.island-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding-top: 12px;
-}
-
-.foot-hint {
-  font-size: 12px;
-  color: rgb(var(--mdui-color-on-surface-variant));
-}
-
-/* 收缩态 Dock */
+/* Dock 胶囊群 */
 .run-dock {
   position: fixed;
   left: 0;
   right: 0;
-  bottom: 18px;
+  bottom: v-bind("DOCK_BOTTOM + 'px'");
   display: flex;
   justify-content: center;
   z-index: 2400;
@@ -963,95 +1102,45 @@ function statusHint(s: RunningSession) {
 
 .run-dock-row {
   display: flex;
+  align-items: center;
+  /*
+   * 容器可能被「宽度冻结」临时撑宽，因此内容必须居中：
+   * 这样冻结与解冻时胶囊的布局位置完全一致（都相对同一个中心），
+   * 解冻收窄容器时不会产生任何位移。内容溢出时退回起始对齐，保证可横向滚动。
+   */
+  justify-content: center;
+  justify-content: safe center;
   gap: 10px;
+  /* 固定 border-box，让宿主写入的 min-width 与 getBoundingClientRect 同口径 */
+  box-sizing: border-box;
   overflow-x: auto;
-  padding-bottom: 6px;
+  overflow-y: hidden;
+  padding: 0 6px 6px;
 }
 
-.run-pill {
-  flex-shrink: 0;
-  --mdui-shape-corner-large: 28px;
+/* 量取终态布局时用的克隆体：禁用一切过渡，读到即「过度结束后」的布局 */
+.dock-measure,
+.dock-measure * {
+  transition: none !important;
 }
 
-.run-pill.is-active {
-  --mdui-color-primary-container: var(--mdui-color-secondary-container);
-  --mdui-color-on-primary-container: var(--mdui-color-on-secondary-container);
+/* 幽灵层：并行切换期间承载「正在收缩的旧守护进程」，必须压在面板(2500)之上 */
+.island-ghost-host {
+  position: fixed;
+  inset: 0;
+  z-index: 2550;
+  pointer-events: none;
 }
 
-.pill-icon {
-  width: 24px;
-  height: 24px;
-  border-radius: 4px;
-  object-fit: cover;
-  image-rendering: pixelated;
-}
-
-.pill-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 240px;
-  min-width: 0;
-}
-
-.pill-name {
-  font-weight: 600;
-  font-size: 13px;
-  max-width: 150px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.pill-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  opacity: 0.88;
-  flex-shrink: 0;
-}
-
-.pill-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
-.dot-running {
-  background: rgb(var(--mdui-color-tertiary));
-}
-
-.dot-launching {
-  background: rgb(var(--mdui-color-error));
-  animation: dock-blink 0.7s ease-in-out infinite;
-}
-
-.dot-exited {
-  background: rgb(var(--mdui-color-outline));
-}
-
-@keyframes dock-blink {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.25;
-  }
+.island-ghost-host,
+.island-ghost-host * {
+  pointer-events: none !important;
 }
 
 .dock-enter-active,
 .dock-leave-active,
 .dock-move {
   transition: all 0.3s var(--mdui-motion-easing-standard);
-}
-
-.dock-frozen .dock-enter-active,
-.dock-frozen .dock-leave-active,
-.dock-frozen .dock-move {
-  transition: none;
 }
 
 .dock-enter-from {

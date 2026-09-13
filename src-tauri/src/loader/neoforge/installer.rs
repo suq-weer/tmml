@@ -4,18 +4,19 @@
 //! 下载 installer.jar
 //!   -> install_profile.json
 //!   -> 预下载安装期 Maven 依赖
+//!   -> 读取 version.json（提前，供 Java 版本预检）
+//!   -> Java 版本预检
 //!   -> Java processors（仅客户端，串行 + 输出校验）
-//!   -> version.json（mainClass/arguments/libraries）
 //!   -> 下载运行时库并生成 patch
 //! ```
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::{io::Read, path::PathBuf};
 
+use crate::downloader::core::{sha1_hex_file, DownloadPhase, PhaseProgress};
 use crate::downloader::deserializer::{Arguments, Artifact, OnceLibraries};
-use crate::downloader::minecraft::{DownloadPhase, PhaseProgress};
 use crate::loader::{
-    download::{sha1_hex_file, RepoArtifact},
+    download::RepoArtifact,
     maven::relative_path_of,
     neoforge::{
         catalog::{is_legacy_1201, mc_supports_neoforge},
@@ -50,10 +51,13 @@ fn installer_url(minecraft_version: &str, loader_version: &str) -> String {
     }
 }
 
-fn read_zip_entry(path: &std::path::Path, entry_name: &str) -> Result<Vec<u8>> {
-    let file =
-        std::fs::File::open(path).with_context(|| format!("打开 {} 失败", path.display()))?;
-    let mut archive = zip::ZipArchive::new(file).context("解析 zip 失败")?;
+/// 从 zip 中读取一个条目（先把整个 zip 异步读入内存，再做纯内存解析，避免阻塞运行时）
+async fn read_zip_entry(path: &std::path::Path, entry_name: &str) -> Result<Vec<u8>> {
+    let bytes = tokio::fs::read(path)
+        .await
+        .with_context(|| format!("读取 {} 失败", path.display()))?;
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(bytes)).context("解析 zip 失败")?;
     let normalized: String = entry_name.trim_start_matches('/').replace('\\', "/");
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
@@ -67,7 +71,7 @@ fn read_zip_entry(path: &std::path::Path, entry_name: &str) -> Result<Vec<u8>> {
 }
 
 async fn parse_install_profile(installer: &std::path::Path) -> Result<InstallProfile> {
-    let data = read_zip_entry(installer, "install_profile.json")?;
+    let data = read_zip_entry(installer, "install_profile.json").await?;
     serde_json::from_slice(&data).context("解析 install_profile.json 失败")
 }
 
@@ -78,10 +82,11 @@ async fn predownload_libraries(
     progress: &PhaseProgress,
 ) -> Result<()> {
     for lib in libraries {
+        ctx.check_cancel()?;
         let Some(artifact) = lib.artifact() else {
             continue;
         };
-        let artifact = RepoArtifact {
+        let mut artifact = RepoArtifact {
             rel_path: PathBuf::from(&artifact.path),
             bases: vec![],
             exact_url: artifact.url.clone().filter(|u| !u.is_empty()),
@@ -89,12 +94,16 @@ async fn predownload_libraries(
             size: artifact.size,
         };
         // 精确 url 缺失时按仓库回退
-        let mut artifact = artifact;
         if artifact.exact_url.is_none() {
             artifact.bases = NEOFORGE_REPOS.iter().map(|s| s.to_string()).collect();
         }
-        crate::loader::download::ensure_artifact(&artifact, &ctx.libraries_dir, Some(progress))
-            .await?;
+        crate::loader::download::ensure_artifact(
+            &artifact,
+            &ctx.libraries_dir,
+            Some(progress),
+            Some(&ctx.cancel),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -148,10 +157,15 @@ async fn ensure_runtime_library(
         repo.bases = NEOFORGE_REPOS.iter().map(|s| s.to_string()).collect();
     }
 
-    let path = crate::loader::download::ensure_artifact(&repo, &ctx.libraries_dir, Some(progress))
-        .await
-        .map_err(|e| anyhow!("下载 NeoForge 运行时库 {} 失败: {}", describe_lib(lib), e))?;
-    let sha1 = sha1_hex_file(&path)?;
+    let path = crate::loader::download::ensure_artifact(
+        &repo,
+        &ctx.libraries_dir,
+        Some(progress),
+        Some(&ctx.cancel),
+    )
+    .await
+    .map_err(|e| anyhow!("下载 NeoForge 运行时库 {} 失败: {}", describe_lib(lib), e))?;
+    let sha1 = sha1_hex_file(&path).await?;
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
 
     let display_url = artifact
@@ -198,6 +212,7 @@ pub async fn install(
     if !mc_supports_neoforge(minecraft_version) {
         bail!("NeoForge 需要 Minecraft 1.20.1 及以上的正式版");
     }
+    ctx.check_cancel()?;
 
     let temp = ctx.temp_dir();
     if temp.exists() {
@@ -209,9 +224,16 @@ pub async fn install(
     // 1. 下载 installer
     let url = installer_url(minecraft_version, loader_version);
     let installer_progress = ctx.progress(DownloadPhase::LoaderInstaller, 1, 0);
-    crate::loader::download::download_file(&url, &installer_path, None, Some(&installer_progress))
-        .await?;
+    crate::loader::download::download_to_file(
+        &url,
+        &installer_path,
+        None,
+        Some(&installer_progress),
+        Some(&ctx.cancel),
+    )
+    .await?;
     installer_progress.emit(String::new(), 0, 0, 0, true, false);
+    ctx.check_cancel()?;
 
     // 2. 解析 install_profile.json
     let profile = parse_install_profile(&installer_path).await?;
@@ -247,24 +269,49 @@ pub async fn install(
     );
     predownload_libraries(ctx, &profile.libraries, &predownload_progress).await?;
     predownload_progress.emit(String::new(), 0, 0, 0, true, false);
+    ctx.check_cancel()?;
 
-    // 4. 客户端副本 + 执行 processor
-    let client_copy = temp.join("minecraft-client.jar");
-    std::fs::copy(&ctx.client_jar, &client_copy)
-        .with_context(|| format!("复制原版客户端失败: {}", ctx.client_jar.display()))?;
-    let mut runner = ProcessorRunner::new(ctx, &profile, &installer_path, &temp, &client_copy)?;
-    tracing::info!("开始执行 NeoForge 安装 processor");
-    runner.run_all().await?;
-
-    // 5. 读取 version.json 生成 patch
+    // 4. 提前读取 installer 内的 version.json（读取不依赖 processor），用于 Java 版本预检
     let version_path = profile.json.as_deref().unwrap_or("/version.json");
-    let bytes = read_zip_entry(&installer_path, version_path)?;
+    let bytes = read_zip_entry(&installer_path, version_path).await?;
     let loader_json: LoaderVersionJson =
         serde_json::from_slice(&bytes).context("解析 installer version.json 失败")?;
     let main_class = loader_json
         .main_class
+        .clone()
         .ok_or_else(|| anyhow!("installer version.json 缺少 mainClass"))?;
 
+    // 5. Java 版本预检：仅在能探测到本地版本且低于要求时拒绝；探测失败不阻断
+    if let Some(required) = loader_json
+        .java_version
+        .as_ref()
+        .and_then(|j| j.major_version)
+    {
+        match crate::java::probe_java_major(&ctx.java_bin).await {
+            Ok(Some(local)) if local < required => {
+                bail!(
+                    "NeoForge 需要 Java >= {}，当前检测到 Java {}。请在设置中指定 javaPath 后重试",
+                    required,
+                    local
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("Java 版本探测失败，跳过预检: {}", e),
+        }
+    }
+
+    // 6. 客户端副本 + 执行 processor
+    let client_copy = temp.join("minecraft-client.jar");
+    tokio::fs::copy(&ctx.client_jar, &client_copy)
+        .await
+        .with_context(|| format!("复制原版客户端失败: {}", ctx.client_jar.display()))?;
+    let mut runner =
+        ProcessorRunner::new(ctx, &profile, &installer_path, &temp, &client_copy).await?;
+    tracing::info!("开始执行 NeoForge 安装 processor");
+    runner.run_all().await?;
+    ctx.check_cancel()?;
+
+    // 7. 下载运行时库并生成 patch
     let runtime_bytes: u64 = loader_json
         .libraries
         .iter()

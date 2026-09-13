@@ -4,6 +4,7 @@ pub mod appfile;
 pub mod config;
 pub mod downloader;
 pub mod instance;
+pub mod java;
 pub mod launcher;
 pub mod loader;
 pub mod platform;
@@ -150,6 +151,16 @@ pub struct ToastPayload {
     pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version_id: Option<String>,
+    /// 本次安装的唯一标识（＝实例目录名），用于多实例并发时区分进度与取消
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_id: Option<String>,
+    /// 本次安装的加载器类型（"fabric"/"neoforge"；纯净原版为 None），
+    /// 供前端在加载器尚未开始安装时即展示对应阶段
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loader_kind: Option<String>,
+    /// 是否会在加载器安装后追加 Fabric API（仅 Fabric 生效）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub with_fabric_api: Option<bool>,
 }
 
 /// 下载指定版本的全部 Minecraft 文件并建立实例，全程通过 minecraft-download-progress 事件向前端推送进度。
@@ -164,6 +175,26 @@ async fn download_minecraft_version(
     loader: Option<loader::LoaderRequest>,
 ) -> Result<(), String> {
     let has_loader = loader.is_some();
+    // 加载器类型/是否追加 Fabric API 在此刻即确定，随所有 toast 下发，
+    // 使前端不必等加载器阶段产生进度才展示对应流程
+    let loader_kind = loader.as_ref().map(|l| l.kind.as_str().to_string());
+    let with_fabric_api = loader.as_ref().map(|l| l.with_fabric_api);
+    let config = MainConfig::get().await;
+    let defaults = config.instance_defaults();
+
+    // 实例目录名即本次安装的唯一标识 install_id：同一版本可安装多个不同名实例，
+    // 进度与取消均按它隔离，避免同名版本并发安装时互相误伤。
+    let raw_dir = instance_name.clone().unwrap_or_else(|| version_id.clone());
+    let install_id = {
+        let s = instance::sanitize_dir_name(&raw_dir);
+        if s.is_empty() {
+            version_id.clone()
+        } else {
+            s
+        }
+    };
+    let dir_name = install_id.clone();
+
     let start_title = match &loader {
         Some(req) => format!(
             "开始下载并安装 {} {} ({})",
@@ -181,6 +212,9 @@ async fn download_minecraft_version(
             message: None,
             kind: Some("download".into()),
             version_id: Some(version_id.clone()),
+            install_id: Some(install_id.clone()),
+            loader_kind: loader_kind.clone(),
+            with_fabric_api,
         },
     );
 
@@ -188,19 +222,8 @@ async fn download_minecraft_version(
     DOWNLOAD_CANCELS
         .lock()
         .await
-        .insert(version_id.clone(), cancel.clone());
+        .insert(install_id.clone(), cancel.clone());
 
-    let config = MainConfig::get().await;
-    let defaults = config.instance_defaults();
-    let raw_dir = instance_name.clone().unwrap_or_else(|| version_id.clone());
-    let dir_name = {
-        let s = instance::sanitize_dir_name(&raw_dir);
-        if s.is_empty() {
-            version_id.clone()
-        } else {
-            s
-        }
-    };
     let downloader =
         MinecraftDownloader::new(app.clone(), config, cancel.clone(), dir_name.clone());
     let result = run_install_with_loader(
@@ -208,6 +231,7 @@ async fn download_minecraft_version(
         &app,
         &version_id,
         &dir_name,
+        &cancel,
         instance_name.clone(),
         instance_config,
         &defaults,
@@ -215,7 +239,16 @@ async fn download_minecraft_version(
     )
     .await;
     let cancelled = cancel.load(Ordering::Relaxed);
-    DOWNLOAD_CANCELS.lock().await.remove(&version_id);
+    // 仅当表中仍挂着本次的取消标志时才移除，避免并发安装同名实例时误删他人的标志
+    {
+        let mut map = DOWNLOAD_CANCELS.lock().await;
+        if map
+            .get(&install_id)
+            .is_some_and(|flag| Arc::ptr_eq(flag, &cancel))
+        {
+            map.remove(&install_id);
+        }
+    }
 
     let (success, error, toast) = if cancelled {
         (
@@ -231,6 +264,9 @@ async fn download_minecraft_version(
                 message: Some("下载已取消".into()),
                 kind: Some("download".into()),
                 version_id: Some(version_id.clone()),
+                install_id: Some(install_id.clone()),
+                loader_kind: loader_kind.clone(),
+                with_fabric_api,
             },
         )
     } else {
@@ -252,6 +288,9 @@ async fn download_minecraft_version(
                     }),
                     kind: Some("download".into()),
                     version_id: Some(version_id.clone()),
+                    install_id: Some(install_id.clone()),
+                    loader_kind: loader_kind.clone(),
+                    with_fabric_api,
                 },
             ),
             Err(e) => {
@@ -269,6 +308,9 @@ async fn download_minecraft_version(
                         message: Some(e.to_string()),
                         kind: Some("download".into()),
                         version_id: Some(version_id.clone()),
+                        install_id: Some(install_id.clone()),
+                        loader_kind: loader_kind.clone(),
+                        with_fabric_api,
                     },
                 )
             }
@@ -279,6 +321,7 @@ async fn download_minecraft_version(
         DOWNLOAD_FINISHED_EVENT,
         &DownloadFinished {
             version_id: version_id.clone(),
+            install_id: install_id.clone(),
             success,
             error: error.clone(),
         },
@@ -295,6 +338,7 @@ async fn run_install_with_loader(
     app: &tauri::AppHandle,
     version_id: &str,
     dir_name: &str,
+    cancel: &Arc<AtomicBool>,
     instance_name: Option<String>,
     instance_config: Option<instance::InstanceConfig>,
     defaults: &instance::InstanceConfig,
@@ -322,6 +366,8 @@ async fn run_install_with_loader(
             base: content.clone(),
             app: app.clone(),
             version_id: version_id.to_string(),
+            install_id: dir_name.to_string(),
+            cancel: cancel.clone(),
         };
         loader::install_loader(
             req.kind,
@@ -355,11 +401,11 @@ async fn list_loader_versions(
         .map_err(|e| e.to_string())
 }
 
-/// 取消指定版本的下载
+/// 取消指定安装（`install_id` 即实例目录名，与原版下载/加载器安装共用同一标识）
 #[tauri::command]
-async fn cancel_minecraft_download(version_id: String) -> Result<(), String> {
+async fn cancel_minecraft_download(install_id: String) -> Result<(), String> {
     let map = DOWNLOAD_CANCELS.lock().await;
-    if let Some(flag) = map.get(&version_id) {
+    if let Some(flag) = map.get(&install_id) {
         flag.store(true, Ordering::Relaxed);
     }
     Ok(())

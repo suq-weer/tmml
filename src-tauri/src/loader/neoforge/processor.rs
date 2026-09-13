@@ -5,6 +5,9 @@
 //! - 参数逐项传给 Java（不经过 shell），`-cp` 用平台分隔符；
 //! - 支持 `{VAR}` / `'literal'` / `[g:a:v[:c][@ext]]` / `data/file` 展开；
 //! - processor 串行；有 outputs 时先做「存在 + SHA-1 命中则跳过」，跑完再校验。
+//!
+//! `profile.data` 中指向 installer 内部文件的条目会在构造阶段一次性异步预抽取，
+//! 使后续同步的参数展开不再触发磁盘 IO。
 
 use std::{
     collections::HashMap,
@@ -17,7 +20,7 @@ use tokio::process::Command;
 use zip::ZipArchive;
 
 use crate::{
-    downloader::minecraft::DownloadPhase,
+    downloader::core::DownloadPhase,
     loader::{
         install_ctx::InstallContext,
         maven::relative_path_of,
@@ -25,6 +28,25 @@ use crate::{
     },
     platform::path_separator,
 };
+
+/// 从内存中的 installer zip 读取一个条目
+fn read_archive_entry(
+    archive: &mut ZipArchive<std::io::Cursor<Vec<u8>>>,
+    entry: &str,
+) -> Result<Vec<u8>> {
+    if entry.split('/').any(|seg| seg == "..") {
+        bail!("installer 内部文件路径不合法: {}", entry);
+    }
+    for index in 0..archive.len() {
+        let mut e = archive.by_index(index)?;
+        if e.name().replace('\\', "/") == entry {
+            let mut data = Vec::new();
+            e.read_to_end(&mut data)?;
+            return Ok(data);
+        }
+    }
+    bail!("installer 内未找到文件 {}", entry)
+}
 
 /// 数据条目里指向 installer 内部文件的形态
 pub struct ProcessorRunner<'a> {
@@ -41,7 +63,7 @@ pub struct ProcessorRunner<'a> {
 }
 
 impl<'a> ProcessorRunner<'a> {
-    pub fn new(
+    pub async fn new(
         ctx: &'a InstallContext,
         profile: &'a InstallProfile,
         installer_path: &'a Path,
@@ -57,7 +79,7 @@ impl<'a> ProcessorRunner<'a> {
             };
             lib_paths.insert(lib.name.clone(), ctx.libraries_dir.join(path));
         }
-        Ok(Self {
+        let mut runner = Self {
             ctx,
             profile,
             installer_path,
@@ -66,7 +88,51 @@ impl<'a> ProcessorRunner<'a> {
             lib_paths,
             data_tokens: HashMap::new(),
             main_class_cache: HashMap::new(),
-        })
+        };
+        runner.preextract_data().await?;
+        Ok(runner)
+    }
+
+    /// 预抽取 `profile.data` 中指向 installer 内部文件的条目（只读一次 installer zip）。
+    fn collect_data_targets(&self) -> Vec<(String, String)> {
+        let mut targets = Vec::new();
+        for (key, d) in &self.profile.data {
+            let Some(raw) = d.client.clone().or_else(|| d.server.clone()) else {
+                continue;
+            };
+            let t = raw.trim();
+            if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+                continue; // 字面量
+            }
+            let entry = t.strip_prefix('/').unwrap_or(t);
+            if entry.starts_with("data/") {
+                targets.push((key.clone(), entry.replace('\\', "/")));
+            }
+        }
+        targets
+    }
+
+    /// 一次性异步读取 installer，并把内部 data 文件写进临时目录
+    async fn preextract_data(&mut self) -> Result<()> {
+        let targets = self.collect_data_targets();
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let bytes = tokio::fs::read(self.installer_path)
+            .await
+            .with_context(|| format!("打开 installer 失败: {}", self.installer_path.display()))?;
+        let mut archive =
+            ZipArchive::new(std::io::Cursor::new(bytes)).context("解析 installer 失败")?;
+        for (key, entry) in targets {
+            let data = read_archive_entry(&mut archive, &entry)?;
+            let dest = self.temp_dir.join("data").join(&entry);
+            if let Some(parent) = dest.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::write(&dest, &data).await?;
+            self.data_tokens.insert(key, dest.display().to_string());
+        }
+        Ok(())
     }
 
     fn base_token(&self, key: &str) -> Option<String> {
@@ -184,7 +250,7 @@ impl<'a> ProcessorRunner<'a> {
         Ok(resolved)
     }
 
-    /// 从 installer jar 内提取一个文件到临时目录（幂等）
+    /// 从 installer jar 内提取一个文件到临时目录（幂等；预抽取未覆盖时的兜底路径）
     fn extract_entry(&mut self, entry_path: &str) -> Result<PathBuf> {
         let normalized: String = entry_path.replace('\\', "/");
         if normalized.split('/').any(|seg| seg == "..") {
@@ -221,14 +287,16 @@ impl<'a> ProcessorRunner<'a> {
         })
     }
 
-    /// 读取 jar 的 Main-Class
-    fn main_class_of(&mut self, jar: &Path) -> Result<String> {
+    /// 读取 jar 的 Main-Class（异步读入内存后解析，避免阻塞运行时）
+    async fn main_class_of(&mut self, jar: &Path) -> Result<String> {
         if let Some(c) = self.main_class_cache.get(jar) {
             return Ok(c.clone());
         }
-        let file = std::fs::File::open(jar)
+        let bytes = tokio::fs::read(jar)
+            .await
             .with_context(|| format!("打开 processor jar 失败: {}", jar.display()))?;
-        let mut archive = ZipArchive::new(file).context("解析 processor jar 失败")?;
+        let mut archive =
+            ZipArchive::new(std::io::Cursor::new(bytes)).context("解析 processor jar 失败")?;
         let mut manifest: Option<String> = None;
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index)?;
@@ -317,7 +385,7 @@ impl<'a> ProcessorRunner<'a> {
                 bail!("processor 输出文件不存在: {}（{}）", target.display(), key);
             }
             if Self::expected_sha(&expected) {
-                let actual = crate::loader::download::sha1_hex_file(&target)?;
+                let actual = crate::downloader::core::sha1_hex_file(&target).await?;
                 if !actual.eq_ignore_ascii_case(&expected) {
                     bail!(
                         "processor 输出校验失败 {}: 期望 {} 实际 {}",
@@ -345,7 +413,7 @@ impl<'a> ProcessorRunner<'a> {
                 break;
             }
             if Self::expected_sha(&expected) {
-                let actual = crate::loader::download::sha1_hex_file(&target)?;
+                let actual = crate::downloader::core::sha1_hex_file(&target).await?;
                 if !actual.eq_ignore_ascii_case(&expected) {
                     let _ = std::fs::remove_file(&target);
                     ready = false;
@@ -369,6 +437,8 @@ impl<'a> ProcessorRunner<'a> {
             self.ctx
                 .progress(DownloadPhase::LoaderProcessors, processors.len() as u64, 0);
         for (index, proc) in processors.iter().enumerate() {
+            // 每个 processor 启动前检查取消，避免最慢的阶段无法中断
+            self.ctx.check_cancel()?;
             tracing::info!(
                 "执行 processor {}/{}: {}",
                 index + 1,
@@ -401,7 +471,7 @@ impl<'a> ProcessorRunner<'a> {
         // 3. 主类从 processor 自身的 jar（proc.jar）MANIFEST 读取，
         //    不能按 classpath 顺序取最后一项——classpath 可能含大量普通依赖
         let main_jar = self.resolve_entry(&proc.jar)?;
-        let main_class = self.main_class_of(&main_jar)?;
+        let main_class = self.main_class_of(&main_jar).await?;
 
         // 4. 展开参数
         let mut args = Vec::new();
