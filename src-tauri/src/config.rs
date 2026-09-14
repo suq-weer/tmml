@@ -4,34 +4,137 @@ use crate::appfile::dirs;
 use crate::instance::InstanceConfig;
 use anyhow::Result;
 use futures_util::lock::Mutex;
+use tauri::{AppHandle, Emitter};
 
+/// 主配置在磁盘上被外部修改时广播的事件名（载荷为最新的 [`MainConfig`]）
+pub const MAIN_CONFIG_CHANGED_EVENT: &str = "main-config-changed";
+
+/// 全局外观方案（三选一，互斥）
+#[derive(
+    serde::Deserialize, serde::Serialize, Clone, Copy, Debug, Default, PartialEq, Eq,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum AppearanceScheme {
+    /// 默认：不叠加任何背景图与窗口特效
+    #[default]
+    None,
+    /// 自定义背景：标题栏 / 正文容器可使用自定义背景图片
+    Custom,
+    /// 透明窗口：窗口尝试亚克力透明（Windows 亚克力 / Linux 模糊），标题栏无背景色
+    Transparent,
+}
+
+/// 标题栏高度变化（展开 20rem ↔ 收缩 4rem）时背景图的垂直对齐锚点
+#[derive(
+    serde::Deserialize, serde::Serialize, Clone, Copy, Debug, Default, PartialEq, Eq,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundAnchor {
+    #[default]
+    Top,
+    Center,
+    Bottom,
+}
+
+/// 序列化统一采用 camelCase（与前端 `query_backend.ts` 及 `set_main_config` 入参
+/// `MainConfigUpdate` 对齐）；各字段保留原蛇形名作为 alias，兼容旧版 config.json。
 #[derive(serde::Deserialize, serde::Serialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct MainConfig {
+    #[serde(alias = "accent_color")]
     pub accent_color: u32,
-    #[serde(default)]
+    #[serde(default, alias = "download_concurrency")]
     pub download_concurrency: u32,
-    #[serde(default)]
+    #[serde(default, alias = "mirror_url")]
     pub mirror_url: Option<String>,
     /// 全局默认实例分辨率宽
-    #[serde(default)]
+    #[serde(default, alias = "default_width")]
     pub default_width: u32,
     /// 全局默认实例分辨率高
-    #[serde(default)]
+    #[serde(default, alias = "default_height")]
     pub default_height: u32,
-    #[serde(default)]
+    #[serde(default, alias = "default_jvm_args")]
     pub default_jvm_args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "default_game_args")]
     pub default_game_args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "default_launch_command_prefix")]
     pub default_launch_command_prefix: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "default_launch_command_suffix")]
     pub default_launch_command_suffix: Vec<String>,
     /// 全局默认 java 可执行程序路径（为空时使用 PATH 上的 java）
-    #[serde(default)]
+    #[serde(default, alias = "default_java_path")]
     pub default_java_path: Option<String>,
     /// 默认游戏档案 id（启动时自动切换到此档案；空表示未设置）
-    #[serde(default)]
+    #[serde(default, alias = "default_profile_id")]
     pub default_profile_id: Option<String>,
+    /// 启动实例时是否执行 Java 兼容性检查（关闭后即使运行时版本过低也允许启动）
+    #[serde(default = "default_true", alias = "java_compatibility_check")]
+    pub java_compatibility_check: bool,
+    /// 是否跟随系统强调色（开启时系统色变化会写入 accent_color 并应用；手动选色会自动关闭）
+    #[serde(default = "default_true", alias = "follow_system_accent")]
+    pub follow_system_accent: bool,
+    /// 全局外观方案：none（默认）| custom（自定义背景）| transparent（透明窗口）
+    #[serde(default, alias = "appearance_scheme")]
+    pub appearance_scheme: AppearanceScheme,
+    /// 标题栏自定义背景图文件名（存放于 `backgrounds/` 目录，配置只记录文件名）
+    #[serde(default, alias = "titlebar_image")]
+    pub titlebar_image: Option<String>,
+    /// 标题栏是否跟随正文容器（共用整窗背景图，图片铺满整个窗口）
+    #[serde(default, alias = "titlebar_follow_body")]
+    pub titlebar_follow_body: bool,
+    /// 标题栏高度变化时背景图的垂直对齐锚点
+    #[serde(default, alias = "titlebar_anchor")]
+    pub titlebar_anchor: BackgroundAnchor,
+    /// 标题栏背景图融合度 0..100（越大越透明：0 完全显示图片，100 完全被默认底色覆盖）
+    #[serde(default, alias = "titlebar_tint")]
+    pub titlebar_tint: u32,
+    /// 标题栏背景模糊半径（px）
+    #[serde(default = "default_titlebar_blur", alias = "titlebar_blur")]
+    pub titlebar_blur: u32,
+    /// 正文容器自定义背景图文件名
+    #[serde(default, alias = "body_image")]
+    pub body_image: Option<String>,
+    /// 正文容器背景图融合度 0..100
+    #[serde(default, alias = "body_tint")]
+    pub body_tint: u32,
+    /// 正文容器背景模糊半径（px）
+    #[serde(default, alias = "body_blur")]
+    pub body_blur: u32,
+}
+
+/// 布尔字段的默认值：兼容性检查默认开启
+fn default_true() -> bool {
+    true
+}
+
+/// 标题栏模糊的默认值。
+///
+/// 必须显式声明：`#[serde(default)]` 对 `u32` 会取 `0`，会覆盖掉
+/// `MainConfig::default()` 里的非零值（旧配置文件升级时会丢掉这个默认值）。
+fn default_titlebar_blur() -> u32 {
+    8
+}
+
+/// 背景图模糊半径上限（px），避免极端参数把 WebView 合成拖垮
+pub const MAX_BACKGROUND_BLUR: u32 = 64;
+
+/// 规范化背景图文件名：空白视为「清除」（`None`），并且只保留文件名部分，
+/// 避免把路径写进配置（也杜绝 `../` 之类的路径穿越）。
+pub fn normalize_background_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = std::path::Path::new(trimmed)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| trimmed.to_string());
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
 }
 
 impl Default for MainConfig {
@@ -48,6 +151,17 @@ impl Default for MainConfig {
             default_launch_command_suffix: Vec::new(),
             default_java_path: None,
             default_profile_id: None,
+            java_compatibility_check: true,
+            follow_system_accent: true,
+            appearance_scheme: AppearanceScheme::None,
+            titlebar_image: None,
+            titlebar_follow_body: false,
+            titlebar_anchor: BackgroundAnchor::Top,
+            titlebar_tint: 0,
+            titlebar_blur: 8,
+            body_image: None,
+            body_tint: 0,
+            body_blur: 0,
         }
     }
 }
@@ -128,4 +242,106 @@ impl MainConfig {
             height: Some(self.default_height),
         }
     }
+}
+
+// | 配置文件外部变化监听 |
+
+/// 事件去抖时长：编辑器保存常触发多次事件，合并为一次处理
+const WATCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// 监听 `config.json` 的外部变化（其他进程写入或手动编辑），重载内存缓存并广播
+/// [`MAIN_CONFIG_CHANGED_EVENT`]。
+///
+/// 监听的是**配置目录**而非单个文件：编辑器保存普遍采用「写临时文件 + rename 替换」，
+/// 盯单文件会失去监听；事件再按文件名过滤。本进程自身写入造成的回声通过
+/// 「文件内容与内存缓存是否一致」判定并忽略，因此不会形成事件环。
+pub fn spawn_watcher(app: AppHandle) {
+    use notify::{RecursiveMode, Watcher};
+
+    let Ok(dir) = dirs::config() else {
+        tracing::warn!("无法定位配置目录，跳过配置文件监听");
+        return;
+    };
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+        let Ok(event) = result else {
+            return;
+        };
+        let hit = event.paths.iter().any(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().eq_ignore_ascii_case("config.json"))
+                .unwrap_or(false)
+        });
+        if hit {
+            let _ = tx.send(());
+        }
+    });
+
+    let mut watcher = match watcher {
+        Ok(watcher) => watcher,
+        Err(e) => {
+            tracing::warn!("创建配置文件监听器失败: {}", e);
+            return;
+        }
+    };
+    if let Err(e) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
+        tracing::warn!("监听配置目录失败: {}", e);
+        return;
+    }
+
+    tauri::async_runtime::spawn(async move {
+        // watcher 必须保活：随任务一起存活，任务结束前监听不会中断
+        let _watcher = watcher;
+        while rx.recv().await.is_some() {
+            tokio::time::sleep(WATCH_DEBOUNCE).await;
+            // 丢弃去抖窗口内的后续事件
+            while rx.try_recv().is_ok() {}
+            reload_from_disk(&app).await;
+        }
+    });
+}
+
+/// 读取磁盘配置；仅当与内存缓存不同才更新并广播
+async fn reload_from_disk(app: &AppHandle) {
+    let path = match config_file() {
+        Ok(path) => path,
+        Err(e) => {
+            tracing::warn!("定位配置文件失败: {}", e);
+            return;
+        }
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Some(config) = apply_external_text(&text).await else {
+        return;
+    };
+    tracing::info!("检测到配置文件外部变化，已重新加载");
+    if let Err(e) = app.emit(MAIN_CONFIG_CHANGED_EVENT, &config) {
+        tracing::warn!("广播配置变更事件失败: {}", e);
+    }
+}
+
+/// 用外部文本覆盖内存缓存；与缓存一致（自身写入的回声）或解析失败时返回 `None`
+async fn apply_external_text(text: &str) -> Option<MainConfig> {
+    let incoming: MainConfig = match serde_json::from_str(text) {
+        Ok(config) => config,
+        Err(e) => {
+            // 可能是写入中的半成品，忽略本次变化，等待下一次事件
+            tracing::debug!("配置文件解析失败，忽略本次变化: {}", e);
+            return None;
+        }
+    };
+
+    let mut guard = STATE.lock().await;
+    if !guard.loaded {
+        // 尚未加载：交给首次 get() 正常读取，避免与之竞态
+        return None;
+    }
+    if serde_json::to_string_pretty(&guard.config).ok().as_deref() == Some(text) {
+        return None;
+    }
+    guard.config = incoming.clone();
+    Some(incoming)
 }

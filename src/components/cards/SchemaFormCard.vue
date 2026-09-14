@@ -111,6 +111,21 @@ function onEnumChange(field: FieldSpec, e: Event): void {
   commit();
 }
 
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+
+/** 供原生 <input type="color"> 使用的值：非法的十六进制一律回退为纯黑，避免控件报错 */
+function safe_color(value: unknown): string {
+  const text = typeof value === "string" ? value.trim() : "";
+  return HEX_COLOR.test(text) ? text : "#000000";
+}
+
+function onColorInput(field: FieldSpec, e: Event): void {
+  const key = field.key;
+  values[key] = String((e.target as HTMLInputElement).value ?? "");
+  clearError(key);
+  commit();
+}
+
 function args_token_count(field: FieldSpec): number {
   const raw = raw_text[field.key] ?? "";
   return raw.trim().length === 0 ? 0 : split_args(raw).length;
@@ -262,6 +277,24 @@ defineExpose({ validate, firstError, reset, errors });
               ></mdui-text-field>
             </template>
 
+            <template v-else-if="field.kind === 'color'">
+              <div class="color-row">
+                <input
+                  class="color-swatch"
+                  type="color"
+                  :value="safe_color(values[field.key])"
+                  @input="onColorInput(field, $event)"
+                />
+                <mdui-text-field
+                  variant="outlined"
+                  :label="field.label"
+                  placeholder="#RRGGBB"
+                  :value="String(values[field.key] ?? '')"
+                  @input="onTextInput(field, $event)"
+                ></mdui-text-field>
+              </div>
+            </template>
+
             <div class="support-line">
               <span v-if="field.desc" class="support">{{ field.desc }}</span>
               <span
@@ -408,5 +441,43 @@ defineExpose({ validate, firstError, reset, errors });
 
 .bool-row.has-error .field-label {
   color: rgb(var(--mdui-color-error));
+}
+
+.color-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.color-row mdui-text-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.color-swatch {
+  flex-shrink: 0;
+  width: 3rem;
+  height: 3rem;
+  padding: 0;
+  border: 1px solid rgb(var(--mdui-color-outline));
+  border-radius: var(--mdui-shape-corner-medium);
+  background: none;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+.color-swatch::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+.color-swatch::-webkit-color-swatch {
+  border: none;
+  border-radius: var(--mdui-shape-corner-medium);
+}
+
+.color-swatch::-moz-color-swatch {
+  border: none;
+  border-radius: var(--mdui-shape-corner-medium);
 }
 </style>

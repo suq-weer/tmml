@@ -1,16 +1,19 @@
 #![allow(linker_messages)]
 
 pub mod appfile;
+pub mod appearance;
 pub mod config;
 pub mod downloader;
 pub mod instance;
 pub mod java;
+pub mod jdk;
 pub mod launcher;
 pub mod loader;
 pub mod platform;
 pub mod profile;
 pub mod runtime;
 pub mod skin;
+pub mod theme;
 pub mod util;
 
 use std::{
@@ -23,7 +26,7 @@ use std::{
 
 use crate::{
     appfile::dirs,
-    config::MainConfig,
+    config::{normalize_background_name, MainConfig, MAX_BACKGROUND_BLUR},
     downloader::{
         deserializer,
         minecraft::{DownloadFinished, MinecraftDownloader, DOWNLOAD_FINISHED_EVENT},
@@ -530,6 +533,17 @@ struct MainConfigUpdate {
     default_launch_command_suffix: Option<Vec<String>>,
     default_java_path: Option<String>,
     default_profile_id: Option<String>,
+    java_compatibility_check: Option<bool>,
+    follow_system_accent: Option<bool>,
+    appearance_scheme: Option<config::AppearanceScheme>,
+    titlebar_image: Option<String>,
+    titlebar_follow_body: Option<bool>,
+    titlebar_anchor: Option<config::BackgroundAnchor>,
+    titlebar_tint: Option<u32>,
+    titlebar_blur: Option<u32>,
+    body_image: Option<String>,
+    body_tint: Option<u32>,
+    body_blur: Option<u32>,
 }
 
 /// 修改主配置并持久化，仅更新传入的字段
@@ -581,22 +595,91 @@ async fn set_main_config(update: MainConfigUpdate) -> Result<MainConfig, String>
                 Some(profile.trim().to_string())
             };
         }
+        if let Some(enabled) = update.java_compatibility_check {
+            config.java_compatibility_check = enabled;
+        }
+        if let Some(enabled) = update.follow_system_accent {
+            config.follow_system_accent = enabled;
+        }
+        if let Some(scheme) = update.appearance_scheme {
+            config.appearance_scheme = scheme;
+        }
+        if let Some(name) = update.titlebar_image {
+            config.titlebar_image = normalize_background_name(&name);
+        }
+        if let Some(enabled) = update.titlebar_follow_body {
+            config.titlebar_follow_body = enabled;
+        }
+        if let Some(anchor) = update.titlebar_anchor {
+            config.titlebar_anchor = anchor;
+        }
+        if let Some(tint) = update.titlebar_tint {
+            config.titlebar_tint = tint.min(100);
+        }
+        if let Some(blur) = update.titlebar_blur {
+            config.titlebar_blur = blur.min(MAX_BACKGROUND_BLUR);
+        }
+        if let Some(name) = update.body_image {
+            config.body_image = normalize_background_name(&name);
+        }
+        if let Some(tint) = update.body_tint {
+            config.body_tint = tint.min(100);
+        }
+        if let Some(blur) = update.body_blur {
+            config.body_blur = blur.min(MAX_BACKGROUND_BLUR);
+        }
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// 扫描本机已安装的 Java 运行时（只读，不修改系统内容）
+#[tauri::command]
+async fn list_local_javas() -> Vec<java::JavaInstallation> {
+    java::list_local_javas().await
+}
+
+/// 下载并安装指定供应商 / 主版本的 JDK 到启动器目录。
+///
+/// `id` 由前端生成，用于把进度事件与取消请求关联到同一次下载；返回安装后的可执行文件路径。
+#[tauri::command]
+async fn download_jdk(
+    app: tauri::AppHandle,
+    vendor: jdk::JdkVendor,
+    feature_version: u32,
+    id: String,
+) -> Result<String, String> {
+    jdk::download_and_install(app, id, vendor, feature_version)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 取消进行中的 JDK 下载（清理临时分片）
+#[tauri::command]
+async fn cancel_jdk_download(id: String) {
+    jdk::cancel_download(&id).await;
+}
+
+/// 删除启动器自建目录中的 Java 运行时（系统安装的 Java 会被拒绝）
+#[tauri::command]
+async fn delete_managed_jdk(java_path: String) -> Result<(), String> {
+    jdk::delete_managed_jdk(&java_path)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_tracing::Builder::new()
                 .with_max_level(LevelFilter::DEBUG)
                 .build(),
         )
-        .setup(|_app| {
+        .setup(|app| {
             // 启动时从本地缓存填充版本清单，避免离线时无法获取；并确保生成默认 config.json、切换默认游戏档案
             tauri::async_runtime::spawn(async {
                 crate::downloader::provider::load_local_manifest().await;
@@ -605,6 +688,9 @@ pub fn run() {
                     tracing::warn!("初始化当前游戏档案失败: {}", e);
                 }
             });
+            // 配置文件双向同步：外部修改 → 重载并广播；系统强调色变化 → 跟随写入并广播
+            config::spawn_watcher(app.handle().clone());
+            theme::spawn_system_accent_watcher(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -629,7 +715,15 @@ pub fn run() {
             launcher::launch_minecraft,
             launcher::stop_minecraft_session,
             get_main_config,
-            set_main_config
+            set_main_config,
+            list_local_javas,
+            download_jdk,
+            cancel_jdk_download,
+            delete_managed_jdk,
+            appearance::import_background_image,
+            appearance::read_background_image,
+            appearance::delete_background_image,
+            appearance::apply_window_appearance
         ])
         .build(tauri::generate_context!())
         .expect("初始化 Tauri 框架时遇到错误")

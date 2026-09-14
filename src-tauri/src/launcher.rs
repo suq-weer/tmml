@@ -27,8 +27,10 @@ use tauri::{AppHandle, Emitter};
 
 use crate::{
     appfile::dirs,
+    config::MainConfig,
     downloader::deserializer::VersionContent,
     instance::{self, InstanceConfig},
+    java,
     profile::{self, GameProfile},
     runtime,
 };
@@ -147,6 +149,8 @@ struct SessionBundle {
     config: InstanceConfig,
     profile: GameProfile,
     java_bin: String,
+    /// 是否启用 Java 兼容性检查（来自全局配置）
+    java_check: bool,
     game_dir: PathBuf,
     natives_dir: PathBuf,
     libraries_root: PathBuf,
@@ -198,6 +202,7 @@ pub async fn launch_minecraft(app: AppHandle, instance_id: String) -> Result<Lau
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "java".to_string());
+    let java_check = MainConfig::get().await.java_compatibility_check;
 
     let natives_dir = game_dir.join("natives");
     let libraries_root = dot_minecraft.join("libraries");
@@ -230,6 +235,7 @@ pub async fn launch_minecraft(app: AppHandle, instance_id: String) -> Result<Lau
         config,
         profile,
         java_bin,
+        java_check,
         game_dir,
         natives_dir,
         libraries_root,
@@ -412,69 +418,109 @@ fn run_session_inner(app: &AppHandle, b: &SessionBundle) {
     spawn_and_run(app, b, command);
 }
 
+/// 启动前的 Java 兼容性检查。
+///
+/// 通过时返回 `Ok`；运行时版本低于实例最低要求、或位数不满足时返回 `Err`（阻止启动），
+/// 同时弹出一条可操作的提示。兼容性检查开关关闭时只记录日志、不拦截。
+/// 探测不到版本号时不拦截，避免误伤。
 fn preflight_java<F>(app: &AppHandle, b: &SessionBundle, syslog: &mut F) -> Result<(), String>
 where
     F: FnMut(String),
 {
-    let _ = app;
-    let required = b.content.java_version.major_version as i64;
-    match java_major(&b.java_bin) {
-        Ok(Some(major)) => {
-            syslog(format!(
-                "[Java] {}（主版本 {}，{} 需要 {}）",
-                b.java_bin, major, b.content.id, required
-            ));
-            if (major as i64) < required {
-                syslog(format!(
-                    "[警告] Java 主版本 {} 低于 {} 要求的 {}，可能无法启动",
-                    major, b.content.id, required
-                ));
-            }
-            Ok(())
-        }
-        Ok(None) => {
-            syslog(format!(
-                "[警告] 无法解析 {} 的版本号，继续尝试启动",
-                b.java_bin
-            ));
-            Ok(())
-        }
-        Err(e) => Err(format!(
-            "无法运行 Java（{}）：{}。请安装 Java 或在实例配置里指定 javaPath。",
-            b.java_bin, e
-        )),
+    let requirement =
+        java::required_java(&b.content.id, Some(b.content.java_version.major_version));
+
+    if b.content.java_version.major_version == 0 {
+        syslog(format!(
+            "[提示] 版本描述文件未提供 javaVersion，改按内置版本表判定：Java {}",
+            requirement.major
+        ));
     }
+
+    if !b.java_check {
+        syslog(format!(
+            "[Java] 兼容性检查已关闭（{} 建议 Java {} 或更高）",
+            b.content.id, requirement.major
+        ));
+        return Ok(());
+    }
+
+    let probe = java::probe_java_sync(&b.java_bin).map_err(|e| {
+        format!(
+            "无法运行 Java（{}）：{}。请在「设置 → Java 管理」中选择或下载一个可用的运行时。",
+            b.java_bin, e
+        )
+    })?;
+
+    let Some(local) = probe.major else {
+        syslog(format!(
+            "[警告] 无法解析 {} 的版本号，跳过兼容性检查继续启动",
+            b.java_bin
+        ));
+        return Ok(());
+    };
+
+    syslog(format!(
+        "[Java] {}（主版本 {}，{} 位；{} 最低要求 Java {}）",
+        b.java_bin,
+        local,
+        probe
+            .bits
+            .map(|bits| bits.to_string())
+            .unwrap_or_else(|| "未知".to_string()),
+        b.content.id,
+        requirement.major
+    ));
+
+    if local < requirement.major {
+        let message = format!(
+            "「{}」需要 Java {} 或更高版本，当前使用的是 {}（Java {}）。请在「设置 → Java 管理」中选择或下载合适的运行时。",
+            b.content.id, requirement.major, b.java_bin, local
+        );
+        emit_toast(app, "error", "Java 版本不兼容", message.clone());
+        return Err(message);
+    }
+
+    if requirement.require_64bit && probe.bits == Some(32) {
+        let message = format!(
+            "「{}」需要 64 位 Java 运行时，当前使用的是 {}（32 位）。请在「设置 → Java 管理」中选择 64 位运行时。",
+            b.content.id, b.java_bin
+        );
+        emit_toast(app, "error", "Java 位数不兼容", message.clone());
+        return Err(message);
+    }
+
+    Ok(())
 }
 
-/// 运行 `java -version`，返回主版本号；输出可解析但找不到版本号时返回 Ok(None)
-fn java_major(java_bin: &str) -> Result<Option<u32>, String> {
-    let out = std::process::Command::new(java_bin)
-        .arg("-version")
-        .output()
-        .map_err(|e| format!("{} -version 启动失败: {}", java_bin, e))?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(parse_java_major(&text))
+/// 运行时版本过低在日志中的特征：Minecraft 以过低 Java 启动时会抛出类文件版本异常
+const RUNTIME_TOO_OLD_MARKERS: &[&str] = &[
+    "UnsupportedClassVersionError",
+    "class file version",
+    "Unsupported major.minor version",
+    "has been compiled by a more recent version",
+];
+
+fn looks_like_runtime_too_old(line: &str) -> bool {
+    RUNTIME_TOO_OLD_MARKERS
+        .iter()
+        .any(|marker| line.contains(marker))
 }
 
-/// 解析形如 `openjdk version "21.0.2"` / `java version "1.8.0_..."` 输出的主版本号
-fn parse_java_major(text: &str) -> Option<u32> {
-    let idx = text.find("version")?;
-    let after = text[idx + "version".len()..].trim_start_matches([' ', '"', '=', '\t']);
-    let num: String = after
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    let mut parts = num.split('.');
-    let first: u32 = parts.next()?.parse().ok()?;
-    if first == 1 {
-        // Java 1.8 -> 主版本 8
-        parts.next().and_then(|s| s.parse().ok()).or(Some(first))
-    } else {
-        Some(first)
+/// 通过全局 `toast` 事件推送一条气泡提示
+fn emit_toast(app: &AppHandle, level: &str, title: &str, message: String) {
+    let payload = crate::ToastPayload {
+        level: level.to_string(),
+        title: title.to_string(),
+        message: Some(message),
+        kind: None,
+        version_id: None,
+        install_id: None,
+        loader_kind: None,
+        with_fabric_api: None,
+    };
+    if let Err(e) = app.emit(crate::TOAST_EVENT, &payload) {
+        tracing::warn!("发送 toast 事件失败: {}", e);
     }
 }
 
@@ -550,14 +596,19 @@ fn spawn_and_run(app: &AppHandle, b: &SessionBundle, command: LaunchCommand) {
     // Windows ConPTY 上主进程退出后 master 未必立刻给 EOF，若单线程顺序
     // 「读到 EOF -> wait」可能永远到不了退出状态上报。这里改为后台持续
     // 转发日志，主流程直接 wait() 进程退出。
+    let runtime_too_old = Arc::new(AtomicBool::new(false));
     let reader_app = app.clone();
+    let reader_flag = runtime_too_old.clone();
     let _ = thread::Builder::new()
         .name(format!("mc-session-reader-{}", sid))
-        .spawn(move || run_pty_reader(reader_app, sid, master));
+        .spawn(move || run_pty_reader(reader_app, sid, master, reader_flag));
 
     // 回收进程（期间后台线程仍在转发游戏日志；用户停止/进程退出都会让 wait 返回）
     let wait_result = child.wait();
     let killed = b.cancel.load(Ordering::Relaxed);
+    let abnormal_exit = matches!(&wait_result, Ok(status) if !status.success());
+    // 仅当「异常退出」且日志中出现运行时版本过低特征时，才归因为版本不兼容
+    let incompatible = abnormal_exit && runtime_too_old.load(Ordering::Relaxed);
     let (code, message) = match &wait_result {
         Ok(status) => {
             if killed {
@@ -567,6 +618,18 @@ fn spawn_and_run(app: &AppHandle, b: &SessionBundle, command: LaunchCommand) {
                 )
             } else if status.success() {
                 (Some(0), "Minecraft 已正常退出".to_string())
+            } else if incompatible {
+                let requirement = java::required_java(
+                    &b.content.id,
+                    Some(b.content.java_version.major_version),
+                );
+                (
+                    Some(status.exit_code() as i32),
+                    format!(
+                        "Minecraft 因 Java 版本不兼容而退出：该实例需要 Java {} 或更高版本，当前运行时版本过低。请在「设置 → Java 管理」中更换运行时后重试。",
+                        requirement.major
+                    ),
+                )
             } else {
                 (
                     Some(status.exit_code() as i32),
@@ -577,12 +640,23 @@ fn spawn_and_run(app: &AppHandle, b: &SessionBundle, command: LaunchCommand) {
         Err(e) => (Some(-1), format!("等待 Minecraft 退出失败: {}", e)),
     };
     syslog(format!("[进程] {}", message));
+    if incompatible {
+        emit_toast(app, "error", "Java 版本不兼容", message.clone());
+    }
     emit_state(app, sid, "exited", pid, code, Some(message));
 }
 
 /// 后台读取 PTY master 并转发游戏日志，直到 EOF/出错（尽力而为）。
 /// 不参与退出状态判定——退出状态由主流程 `child.wait()` 决定。
-fn run_pty_reader(app: AppHandle, sid: u64, master: Box<dyn portable_pty::MasterPty + Send>) {
+///
+/// 转发过程中顺带识别「运行时版本过低」特征，命中即置位 `runtime_too_old`，
+/// 供退出分支据此给出专门的诊断提示。
+fn run_pty_reader(
+    app: AppHandle,
+    sid: u64,
+    master: Box<dyn portable_pty::MasterPty + Send>,
+    runtime_too_old: Arc<AtomicBool>,
+) {
     let mut stream = match master.try_clone_reader() {
         Ok(r) => r,
         Err(e) => {
@@ -590,18 +664,24 @@ fn run_pty_reader(app: AppHandle, sid: u64, master: Box<dyn portable_pty::Master
             return;
         }
     };
+    let mut on_line = |line: String| {
+        if looks_like_runtime_too_old(&line) && !runtime_too_old.swap(true, Ordering::Relaxed) {
+            tracing::warn!(session_id = sid, "检测到 Java 运行时版本不兼容的报错");
+        }
+        emit_log(&app, sid, line, "game");
+    };
     let mut assembler = OutAssembler::default();
     let mut chunk = [0u8; 4096];
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => break, // EOF：子进程侧已关闭
             Ok(n) => {
-                assembler.push(&chunk[..n], &mut |line| emit_log(&app, sid, line, "game"));
+                assembler.push(&chunk[..n], &mut on_line);
             }
             Err(_) => break,
         }
     }
-    assembler.finish(&mut |line| emit_log(&app, sid, line, "game"));
+    assembler.finish(&mut on_line);
     drop(stream);
     drop(master);
 }
@@ -702,18 +782,23 @@ fn emit_plain_lines(bytes: &[u8], emit: &mut dyn FnMut(String)) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_java_major;
-    use super::OutAssembler;
+    use super::{looks_like_runtime_too_old, OutAssembler};
 
     #[test]
-    fn java_major_parsing() {
-        assert_eq!(
-            parse_java_major("openjdk version \"21.0.2\" 2024-01-16"),
-            Some(21)
-        );
-        assert_eq!(parse_java_major("java version \"1.8.0_392\""), Some(8));
-        assert_eq!(parse_java_major("java version \"17.0.9\""), Some(17));
-        assert_eq!(parse_java_major("no version here"), None);
+    fn detects_runtime_too_old_markers() {
+        assert!(looks_like_runtime_too_old(
+            "java.lang.UnsupportedClassVersionError: net/minecraft/client/main/Main has been compiled by a more recent version"
+        ));
+        assert!(looks_like_runtime_too_old(
+            "[main/ERROR]: class file version 65.0 is not supported"
+        ));
+        assert!(looks_like_runtime_too_old(
+            "java.lang.UnsupportedClassVersionError: Unsupported major.minor version 65.0"
+        ));
+        assert!(!looks_like_runtime_too_old(
+            "[Render thread/INFO]: Stopping!"
+        ));
+        assert!(!looks_like_runtime_too_old("java.io.FileNotFoundException"));
     }
 
     const SAMPLE: &str = concat!(

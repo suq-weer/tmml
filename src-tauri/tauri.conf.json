@@ -16,7 +16,9 @@
         "width": 1280,
         "height": 720,
         "minWidth": 540,
-        "minHeight": 600
+        "minHeight": 600,
+        "transparent": true,
+        "decorations": false
       }
     ],
     "security": {

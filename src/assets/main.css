@@ -1,3 +1,17 @@
+/* ===== 应用外壳复位 =====
+ * 桌面应用不应该出现文档级滚动条：html/body 归零外边距，滚动交给内部容器
+ * （`.main-page` 自己带 overflow:auto）。
+ * 窗口配置开启了 transparent，若文档高度超过窗口，不仅会出现外层滚动条，
+ * 主题背景图层还会比窗口小一圈（露出一圈底色 / 透明边）。
+ */
+html,
+body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    overflow: hidden;
+}
+
 .float-hover-card {
     border-color: rgb(var(--mdui-color-outline));
     box-shadow: var(--mdui-elevation-level1);
@@ -43,5 +57,27 @@
     scrollbar-width: thin;
     scrollbar-color: rgb(var(--mdui-color-on-secondary)) transparent;
     /* thumb track */
+}
+
+/* ===== 正文容器隐藏滚动条 =====
+ * 正文容器（mdui-layout-main.main-page）自带 overflow:auto，滚动条会挤占宽度、
+ * 也会与主题背景层叠在一起显得杂乱。这里只隐藏滚动条，滚动本身照常
+ * （滚轮 / 触控板 / 键盘 / 拖拽均可用）。
+ *
+ * 三种引擎各写一遍，覆盖 WebView2(Chromium)、WebKitGTK、Firefox 以及旧 Edge：
+ * - WebKit / Chromium：::-webkit-scrollbar（WebView2 与 WebKitGTK 都走这条）
+ * - 标准属性：scrollbar-width（Firefox / 新版 WebKit / 新版 Chromium）
+ * - 旧 Edge / IE：-ms-overflow-style
+ * 三者都写是刻意为之：任一引擎不认识某条声明就跳过，不影响其余生效。
+ */
+.main-page {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+}
+
+.main-page::-webkit-scrollbar {
+    width: 0;
+    height: 0;
+    display: none;
 }
 

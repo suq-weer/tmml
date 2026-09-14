@@ -1,11 +1,9 @@
 import { createApp } from "vue";
 import App from "./App.vue";
-import { invoke } from "@tauri-apps/api/core";
 import "./assets/main.css";
 import "mdui/mdui.css";
 import "mdui";
 import "./assets/fonts/fonts.css";
-import { setColorScheme } from "mdui";
 import { useDark } from "@vueuse/core";
 import { createMemoryHistory, createRouter } from "vue-router";
 import { interceptConsole } from "@fltsci/tauri-plugin-tracing";
@@ -22,21 +20,23 @@ import InstallEnv from "./pages/install/Env.vue";
 import InstallCustomize from "./pages/install/Customize.vue";
 import InstallStart from "./pages/install/Start.vue";
 import InstallSubmitted from "./pages/install/Submitted.vue";
+import Settings from "./pages/Settings.vue";
+import SettingsAppearance from "./pages/settings/Appearance.vue";
+import SettingsDownload from "./pages/settings/Download.vue";
+import SettingsLaunch from "./pages/settings/Launch.vue";
+import SettingsDisplay from "./pages/settings/Display.vue";
+import SettingsJava from "./pages/settings/Java.vue";
+import { SETTINGS_DEFAULT_PATH } from "./libs/settings_sections";
+import { bootstrap_accent } from "./libs/global_config";
+import { bootstrap_appearance } from "./libs/appearance";
 
 // 初始化日志系统
 interceptConsole({ preserveOriginal: true });
 
-// 获取系统主题色
-invoke<String>("get_system_color")
-  .then((color) => {
-    setColorScheme(color.valueOf());
-    console.debug("已成功应用系统强调色至主题界面！");
-  })
-  .catch((e) => {
-    console.warn("获取系统强调色失败: " + String(e));
-    console.warn("尝试应用默认强调色……");
-    setColorScheme("#4A92CB");
-  });
+// 初始化强调色：跟随系统时应用系统色并写回配置，同时订阅配置/系统色变更事件
+bootstrap_accent();
+// 初始化全局外观方案（背景图 / 透明窗口），并订阅配置变更实时生效
+bootstrap_appearance();
 // 自动深色切换
 const mode = useDark({
   selector: "html",
@@ -90,6 +90,38 @@ const router = createRouter({
           path: "submitted",
           name: "install-submitted",
           component: InstallSubmitted,
+        },
+      ],
+    },
+    {
+      path: "/settings",
+      component: Settings,
+      children: [
+        { path: "", redirect: SETTINGS_DEFAULT_PATH },
+        {
+          path: "appearance",
+          name: "settings-appearance",
+          component: SettingsAppearance,
+        },
+        {
+          path: "java",
+          name: "settings-java",
+          component: SettingsJava,
+        },
+        {
+          path: "download",
+          name: "settings-download",
+          component: SettingsDownload,
+        },
+        {
+          path: "launch",
+          name: "settings-launch",
+          component: SettingsLaunch,
+        },
+        {
+          path: "display",
+          name: "settings-display",
+          component: SettingsDisplay,
         },
       ],
     },

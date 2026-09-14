@@ -8,10 +8,14 @@ import { listen } from '@tauri-apps/api/event';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useRunningStore } from '../libs/running';
 import {
-    DownloadProgressPayload, PHASE_LABELS, ToastItem, ToastLevel, ToastPayload, useToastStore,
+    DownloadProgressPayload, JdkFinishedPayload, JdkProgressPayload, PHASE_LABELS,
+    ToastItem, ToastLevel, ToastPayload, useToastStore,
 } from '../libs/toast';
 
-const { toasts, pushToast, dismissToast, handleDownloadProgress } = useToastStore();
+const {
+    toasts, pushToast, dismissToast, handleDownloadProgress,
+    handleJdkProgress, finishJdkDownload,
+} = useToastStore();
 const { dockClearance } = useRunningStore();
 
 const TOAST_CARD_HEIGHT = 96;
@@ -35,6 +39,8 @@ const visible_toasts = computed(() => toasts.value.slice(-max_visible.value));
 
 let unlisten_toast: (() => void) | null = null;
 let unlisten_progress: (() => void) | null = null;
+let unlisten_jdk_progress: (() => void) | null = null;
+let unlisten_jdk_finished: (() => void) | null = null;
 
 onMounted(async () => {
     window.addEventListener('resize', on_resize);
@@ -44,12 +50,20 @@ onMounted(async () => {
     unlisten_progress = await listen<DownloadProgressPayload>('minecraft-download-progress', (e) => {
         handleDownloadProgress(e.payload);
     });
+    unlisten_jdk_progress = await listen<JdkProgressPayload>('jdk-download-progress', (e) => {
+        handleJdkProgress(e.payload);
+    });
+    unlisten_jdk_finished = await listen<JdkFinishedPayload>('jdk-download-finished', (e) => {
+        finishJdkDownload(e.payload);
+    });
 });
 
 onUnmounted(() => {
     window.removeEventListener('resize', on_resize);
     unlisten_toast?.();
     unlisten_progress?.();
+    unlisten_jdk_progress?.();
+    unlisten_jdk_finished?.();
 });
 
 function level_icon(level: ToastLevel): string {
@@ -77,6 +91,14 @@ function fmt_bytes(n: number): string {
 }
 
 function toast_body(t: ToastItem): string {
+    if (t.jdk) {
+        const d = t.jdk;
+        if (d.finished) return d.message ?? '';
+        if (d.phase === 'extract') return '正在解压并安装…';
+        let s = `下载中 | ${fmt_bytes(d.bytesDone)}/${fmt_bytes(d.bytesTotal)}`;
+        if (d.speed > 0) s += ` | ${fmt_bytes(d.speed)}/s`;
+        return s;
+    }
     if (!t.download) return t.message ?? '';
     if (t.download.finished) return t.download.message ?? '';
     const d = t.download;
@@ -86,8 +108,14 @@ function toast_body(t: ToastItem): string {
     return s;
 }
 
-function download_percent(t: ToastItem): number {
-    const d = t.download;
+/** 是否存在进行中的下载（Minecraft 或 JDK） */
+function is_active_download(t: ToastItem): boolean {
+    if (t.jdk) return !t.jdk.finished;
+    return !!t.download && !t.download.finished;
+}
+
+function progress_percent(t: ToastItem): number {
+    const d = t.jdk ?? t.download;
     if (!d || d.bytesTotal === 0) return 0;
     return Math.min(d.bytesDone / d.bytesTotal, 1);
 }
@@ -99,7 +127,7 @@ function download_percent(t: ToastItem): number {
             <mdui-card
                 v-for="t in visible_toasts"
                 :key="t.id"
-                :class="['toast-card', t.download && !t.download.finished ? 'toast-card-download' : '']"
+                :class="['toast-card', is_active_download(t) ? 'toast-card-download' : '']"
             >
                 <div class="toast-content">
                     <component
@@ -116,9 +144,9 @@ function download_percent(t: ToastItem): number {
                     </mdui-button-icon>
                 </div>
                 <mdui-linear-progress
-                    v-if="t.download && !t.download.finished"
+                    v-if="is_active_download(t)"
                     class="toast-bar"
-                    :value="download_percent(t)"
+                    :value="progress_percent(t)"
                 ></mdui-linear-progress>
             </mdui-card>
         </transition-group>

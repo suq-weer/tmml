@@ -96,6 +96,8 @@ export interface ToastItem extends ToastPayload {
     id: number;
     timestamp: number;
     download?: DownloadToastState;
+    /** JDK 下载进度（与 Minecraft 下载相互独立） */
+    jdk?: JdkToastState;
 }
 
 export interface DownloadProgressPayload {
@@ -113,6 +115,52 @@ export interface DownloadProgressPayload {
     fileSize: number;
     reused: boolean;
     reusedCount: number;
+}
+
+/** JDK 下载阶段：download 为下载归档，extract 为解压安装 */
+export type JdkPhase = 'download' | 'extract';
+
+export interface JdkToastState {
+    /** 与后端取消请求共用的下载标识 */
+    id: string;
+    vendor: string;
+    vendorLabel: string;
+    featureVersion: number;
+    phase: JdkPhase;
+    fileName: string;
+    bytesDone: number;
+    bytesTotal: number;
+    speed: number;
+    finished: boolean;
+    message?: string;
+}
+
+export interface JdkProgressPayload {
+    id: string;
+    vendor: string;
+    phase: string;
+    fileName: string;
+    bytesDone: number;
+    bytesTotal: number;
+    speed: number;
+    finished: boolean;
+}
+
+export interface JdkFinishedPayload {
+    id: string;
+    vendor: string;
+    featureVersion: number;
+    success: boolean;
+    error: string | null;
+    javaPath: string | null;
+}
+
+/** 启动一次 JDK 下载时由前端提供的元信息 */
+export interface JdkStartMeta {
+    id: string;
+    vendor: string;
+    vendorLabel: string;
+    featureVersion: number;
 }
 
 const AUTO_DISMISS_MS: Record<ToastLevel, number> = {
@@ -321,6 +369,12 @@ function handleDownloadProgress(p: DownloadProgressPayload) {
 }
 
 function cancel_if_downloading(item: ToastItem | undefined) {
+    // JDK 下载：与实例下载同一套理念，仅在通知中心关闭条目时取消
+    if (item?.kind === 'jdk' && item.jdk && !item.jdk.finished) {
+        // 解压阶段后端不可中断，取消请求会被忽略（此时也不该提示"取消成功"）
+        cancelJdkDownload(item.jdk.id);
+        return;
+    }
     if (item?.kind === 'download' && item.download && !item.download.finished) {
         // 按 installId 取消：同版本多实例互不干扰；老事件回退 versionId
         const installId = item.installId ?? item.download.installId ?? item.versionId;
@@ -345,6 +399,80 @@ function markAllRead() {
     notifications.value = [];
 }
 
+// ---- JDK 下载提示 ----
+
+function find_jdk(id: string): ToastItem | undefined {
+    const match = (t: ToastItem) => t.kind === 'jdk' && t.jdk?.id === id;
+    return toasts.value.find(match) ?? notifications.value.find(match);
+}
+
+/** 开始一次 JDK 下载提示（进度随后由 jdk-download-progress 事件驱动） */
+function beginJdkDownload(meta: JdkStartMeta): void {
+    if (find_jdk(meta.id)) return;
+    const item: ToastItem = {
+        id: next_id++,
+        level: 'info',
+        title: `正在下载 JDK：${meta.vendorLabel} Java ${meta.featureVersion}`,
+        timestamp: Date.now(),
+        kind: 'jdk',
+        jdk: {
+            id: meta.id,
+            vendor: meta.vendor,
+            vendorLabel: meta.vendorLabel,
+            featureVersion: meta.featureVersion,
+            phase: 'download',
+            fileName: '',
+            bytesDone: 0,
+            bytesTotal: 0,
+            speed: 0,
+            finished: false,
+        },
+    };
+    toasts.value.push(item);
+    notifications.value.unshift(item);
+}
+
+function handleJdkProgress(payload: JdkProgressPayload): void {
+    const item = find_jdk(payload.id);
+    if (!item?.jdk) return;
+    const state = item.jdk;
+    state.phase = payload.phase === 'extract' ? 'extract' : 'download';
+    state.fileName = payload.fileName;
+    state.bytesDone = payload.bytesDone;
+    state.bytesTotal = payload.bytesTotal;
+    state.speed = payload.speed;
+    if (payload.finished) state.finished = true;
+}
+
+function finishJdkDownload(payload: JdkFinishedPayload): void {
+    const item = find_jdk(payload.id);
+    if (!item?.jdk) return;
+    const meta = item.jdk;
+    const cancelled = !payload.success && (payload.error ?? '').includes('取消');
+    meta.finished = true;
+    if (payload.success) {
+        item.level = 'success';
+        item.title = `JDK 安装完成：${meta.vendorLabel} Java ${meta.featureVersion}`;
+        item.message = payload.javaPath ?? '已加入已安装列表';
+    } else if (cancelled) {
+        item.level = 'warning';
+        item.title = '已取消 JDK 下载';
+        item.message = undefined;
+    } else {
+        item.level = 'error';
+        item.title = `JDK 安装失败：${meta.vendorLabel} Java ${meta.featureVersion}`;
+        item.message = payload.error ?? '下载或解压失败';
+    }
+    meta.message = item.message ?? '';
+    schedule_dismiss(item.id, AUTO_DISMISS_MS[item.level]);
+}
+
+/** 请求取消进行中的 JDK 下载（UI 收敛交给 jdk-download-finished 事件） */
+function cancelJdkDownload(id: string): void {
+    invoke('cancel_jdk_download', { id })
+        .catch((e) => console.error('取消 JDK 下载失败:', e));
+}
+
 export function useToastStore() {
     return {
         toasts,
@@ -354,5 +482,9 @@ export function useToastStore() {
         removeNotification,
         markAllRead,
         handleDownloadProgress,
+        beginJdkDownload,
+        handleJdkProgress,
+        finishJdkDownload,
+        cancelJdkDownload,
     };
 }

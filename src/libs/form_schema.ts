@@ -89,12 +89,25 @@ export interface EnumFieldSpec {
   default?: string;
 }
 
+/** 颜色选择：值为 `#rrggbb` 十六进制字符串 */
+export interface ColorFieldSpec {
+  kind: "color";
+  key: string;
+  label: string;
+  desc?: string;
+  full?: boolean;
+  required?: boolean;
+  /** 十六进制颜色，形如 #rrggbb */
+  default?: string;
+}
+
 export type FieldSpec =
   | TextFieldSpec
   | NumberFieldSpec
   | ArgsFieldSpec
   | BooleanFieldSpec
-  | EnumFieldSpec;
+  | EnumFieldSpec
+  | ColorFieldSpec;
 
 export interface FormSection {
   title: string;
@@ -110,6 +123,7 @@ export interface FormSchema {
 export type FieldValue<F extends FieldSpec> = F extends
   | { kind: "text" }
   | { kind: "enum" }
+  | { kind: "color" }
   ? string
   : F extends { kind: "number" }
     ? number | null
@@ -206,6 +220,16 @@ export function validate_field(
       }
       return null;
     }
+    case "color": {
+      const text = typeof value === "string" ? value.trim() : "";
+      if (text.length === 0) {
+        return field.required ? `请选择「${field.label}」` : null;
+      }
+      if (!/^#[0-9a-fA-F]{6}$/.test(text)) {
+        return `「${field.label}」必须是 #RRGGBB 格式的颜色`;
+      }
+      return null;
+    }
     case "boolean":
       return null;
   }
@@ -229,5 +253,7 @@ export function field_default(field: FieldSpec): unknown {
       return field.default ?? false;
     case "enum":
       return field.default ?? "";
+    case "color":
+      return field.default ?? "#000000";
   }
 }

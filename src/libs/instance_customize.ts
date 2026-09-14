@@ -128,6 +128,9 @@ export function validate_instance_name(raw: string): string | null {
  * 字段一一对应，这样向导最终提交时能直接交给下载任务，由后端在创建实例时
  * 持久化为本地 tmml_instance.json。schema 用 as const 书写，配合
  * FormValues 自动推导出 InstanceCustomizeValues 类型。
+ *
+ * 注意：`javaPath` 不在本 schema 中——它改为由 `Customize.vue` 的「Java 运行时」
+ * 卡片从本机扫描结果里选择，因此单独补在 `InstanceCustomizeValues` 类型上。
  */
 export const INSTANCE_CUSTOMIZE_SCHEMA = {
   sections: [
@@ -148,14 +151,6 @@ export const INSTANCE_CUSTOMIZE_SCHEMA = {
     {
       title: "启动与运行",
       fields: [
-        {
-          kind: "text",
-          key: "javaPath",
-          label: "Java 可执行文件",
-          desc: "留空则自动从 PATH 检测",
-          placeholder: "例如：/usr/lib/jvm/java-21/bin/java",
-          full: true,
-        },
         {
           kind: "args",
           key: "jvmArgs",
@@ -222,10 +217,18 @@ export const INSTANCE_CUSTOMIZE_SCHEMA = {
   ],
 } as const satisfies FormSchema;
 
-/** 由 schema 自动推导出的表单值类型 */
+/**
+ * 表单值类型：由 schema 推导，再补上 `javaPath`。
+ *
+ * `javaPath` 不再由文本控件填写（改为在「Java 运行时」卡片中从本机扫描结果里选择），
+ * 因此不在 schema 字段中，但仍需参与最终提交，故单独补在类型上。
+ */
 export type InstanceCustomizeValues = FormValues<
   typeof INSTANCE_CUSTOMIZE_SCHEMA
->;
+> & {
+  /** 实例使用的 java 可执行文件；空串表示使用全局默认 */
+  javaPath: string;
+};
 
 export function defaults_customize_values(
   versionId: string,
@@ -235,6 +238,7 @@ export function defaults_customize_values(
     (values as Record<string, unknown>)[field.key] = field_default(field);
   }
   (values as Record<string, unknown>).name = versionId;
+  (values as Record<string, unknown>).javaPath = "";
   return values;
 }
 

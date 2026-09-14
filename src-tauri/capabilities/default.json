@@ -9,8 +9,13 @@
     "core:default",
     "opener:default",
     "fs:default",
+    "dialog:default",
     "core:window:default",
     "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-set-effects",
     "tracing:default",
     "tracing:allow-log"
   ]
