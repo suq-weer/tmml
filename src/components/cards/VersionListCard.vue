@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import MCVerListOnce from "../../components/mc_versions/MCVerListOnce.vue";
 import { SingleVersion } from "../../libs/mc_version.ts";
-import { onMounted, ref } from "vue";
+import { onMounted, ref, watch } from "vue";
 import { fetch_mc_version_paged } from "../../libs/query_backend.ts";
+import { useRefreshToken } from "../../libs/refresh.ts";
 import { useToastStore } from "../../libs/toast.ts";
 import { VersionMode } from "../../libs/mc_version.ts";
 import "@mdui/icons/keyboard-arrow-down.js";
@@ -23,8 +24,19 @@ const errorMsg = ref("");
 const collapseRef = ref<HTMLElement>();
 const isExpanded = ref(false);
 
-async function loadPage() {
-  if (loading.value || !hasMore.value) return;
+/** 请求序号：刷新时自增，用于丢弃过期响应 */
+let request_token = 0;
+
+/**
+ * 拉取下一页。
+ *
+ * `force` 供刷新使用：忽略「正在加载」的保护，并让先前在飞的响应作废，
+ * 避免旧数据被追加到刚清空的列表里。
+ */
+async function loadPage(force = false) {
+  if (!hasMore.value) return;
+  if (loading.value && !force) return;
+  const token = ++request_token;
   loading.value = true;
   errorMsg.value = "";
   const data = await fetch_mc_version_paged(
@@ -32,6 +44,7 @@ async function loadPage() {
     page.value,
     props.version_mode,
   );
+  if (token !== request_token) return;
   loading.value = false;
   if (!data) {
     errorMsg.value = "加载失败，请稍后重试";
@@ -43,6 +56,21 @@ async function loadPage() {
   hasMore.value = data.hasMore;
   page.value += 1;
 }
+
+/** 刷新：清空列表，回到第一页重新拉取（后端清单已由刷新按钮强制更新） */
+function reload() {
+  versions.value = [];
+  page.value = 1;
+  total.value = 0;
+  hasMore.value = true;
+  errorMsg.value = "";
+  void loadPage(true);
+}
+
+const refresh_token = useRefreshToken();
+
+// 下载页「刷新」：重新获取该分区的版本列表
+watch(refresh_token, reload);
 
 function output_version_mode(v: VersionMode): String {
   switch (v) {

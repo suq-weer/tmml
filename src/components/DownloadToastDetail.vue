@@ -14,16 +14,18 @@ const LOADER_PHASES = new Set<DownloadPhase>([
     'loaderFabricApi',
 ]);
 
+/** 附加项内容安装阶段 */
+const CONTENT_PHASES = new Set<DownloadPhase>(['contentFiles']);
+
+/** 整合包应用阶段 */
+const MODPACK_PHASES = new Set<DownloadPhase>(['modpackFiles', 'modpackOverrides']);
+
 /**
- * 某个阶段是否应展示。
- *
- * 加载器阶段由「开始事件携带的 loaderKind」直接决定，因此选好加载器后即可在下载原版的
- * 同时列出后续安装流程，不必等加载器阶段产生进度；并按加载器类型精确过滤：
+ * 加载器阶段是否展示：由「开始事件携带的 loaderKind」直接决定，因此选好加载器后即可在
+ * 下载原版的同时列出后续安装流程，不必等加载器阶段产生进度；并按加载器类型精确过滤：
  * NeoForge 不展示 Fabric API 阶段、Fabric 不展示处理器阶段，避免出现永远转圈的无意义行。
  */
-function phase_visible(p: DownloadPhase): boolean {
-    if (!LOADER_PHASES.has(p)) return true; // 原版阶段恒展示
-
+function loader_phase_visible(p: DownloadPhase): boolean {
     const kind = props.state.loaderKind;
     // 兜底：事件未携带加载器信息时，退化为「按该阶段是否已有进度」判断
     if (!kind) {
@@ -42,6 +44,26 @@ function phase_visible(p: DownloadPhase): boolean {
         default:
             return false;
     }
+}
+
+/**
+ * 某个阶段是否应展示。三类会话各自只展示相关阶段：
+ * - 附加项内容安装：仅内容文件阶段；
+ * - 整合包实例创建：原版 + 加载器 + 整合包阶段；
+ * - 普通实例创建：原版 +（可选）加载器阶段。
+ */
+function phase_visible(p: DownloadPhase): boolean {
+    if (props.state.contentKind) {
+        return CONTENT_PHASES.has(p);
+    }
+    if (props.state.isModpack) {
+        if (CONTENT_PHASES.has(p)) return false;
+        if (MODPACK_PHASES.has(p)) return true;
+        if (LOADER_PHASES.has(p)) return loader_phase_visible(p);
+        return true;
+    }
+    if (!LOADER_PHASES.has(p)) return true; // 原版阶段恒展示
+    return loader_phase_visible(p);
 }
 
 const visible_phases = computed(() => ALL_PHASES.filter(phase_visible));

@@ -13,7 +13,10 @@ export type DownloadPhase =
     | 'loaderInstaller'
     | 'loaderLibraries'
     | 'loaderProcessors'
-    | 'loaderFabricApi';
+    | 'loaderFabricApi'
+    | 'contentFiles'
+    | 'modpackFiles'
+    | 'modpackOverrides';
 
 export const ALL_PHASES: DownloadPhase[] = [
     'versionJson',
@@ -26,6 +29,9 @@ export const ALL_PHASES: DownloadPhase[] = [
     'loaderLibraries',
     'loaderProcessors',
     'loaderFabricApi',
+    'contentFiles',
+    'modpackFiles',
+    'modpackOverrides',
 ];
 
 /** 阶段展示名称（加载器阶段与原版下载阶段共用同一套进度 UI） */
@@ -40,6 +46,9 @@ export const PHASE_LABELS: Record<DownloadPhase, string> = {
     loaderLibraries: '下载加载器库',
     loaderProcessors: '执行安装处理器',
     loaderFabricApi: '安装 Fabric API',
+    contentFiles: '安装内容文件',
+    modpackFiles: '下载整合包文件',
+    modpackOverrides: '解压整合包资源',
 };
 
 export interface ToastPayload {
@@ -54,6 +63,10 @@ export interface ToastPayload {
     loaderKind?: string;
     /** 是否会追加 Fabric API（仅 Fabric 生效） */
     withFabricApi?: boolean;
+    /** 附加项内容安装的类型（"mod"/"resourcepack"/"shader"/"map"；实例创建为空） */
+    contentKind?: string;
+    /** 本次实例创建是否会在安装完成后应用整合包内容 */
+    isModpack?: boolean;
 }
 
 export interface FileProgress {
@@ -79,6 +92,10 @@ export interface DownloadToastState {
     loaderKind: string | null;
     /** 是否追加 Fabric API（决定是否展示 loaderFabricApi 阶段） */
     withFabricApi: boolean;
+    /** 附加项内容安装类型（null 表示非内容安装），用于只展示内容阶段 */
+    contentKind: string | null;
+    /** 是否为新实例应用整合包（决定是否展示整合包阶段） */
+    isModpack: boolean;
     level: ToastLevel;
     title: string;
     message?: string;
@@ -98,6 +115,24 @@ export interface ToastItem extends ToastPayload {
     download?: DownloadToastState;
     /** JDK 下载进度（与 Minecraft 下载相互独立） */
     jdk?: JdkToastState;
+    /**
+     * 该次任务失败后可用于「恢复任务」的重试动作。
+     *
+     * 每次提交（含重试）都会重新登记，动作在开始事件到达时认领到本条 Toast 上，
+     * 点击重试后即消费掉（避免重复点击并发起多个任务），重试产生的新条目自带新的动作。
+     */
+    retry?: RetryAction;
+}
+
+/** 失败后可重新发起的任务动作 */
+export interface RetryAction {
+    /**
+     * 以**与首次提交完全相同**的参数重新发起任务。
+     *
+     * 落盘逻辑本身是幂等的（已存在且校验通过的文件会被跳过、`.tmml-part` 支持续传），
+     * 因此重试等价于断点续传，而不会从头再来。
+     */
+    run: () => Promise<void>;
 }
 
 export interface DownloadProgressPayload {
@@ -189,6 +224,8 @@ function create_download_state(payload: ToastPayload): DownloadToastState {
         installId: payload.installId ?? payload.versionId ?? '',
         loaderKind: payload.loaderKind ?? null,
         withFabricApi: payload.withFabricApi ?? false,
+        contentKind: payload.contentKind ?? null,
+        isModpack: payload.isModpack ?? false,
         level: payload.level,
         title: payload.title,
         message: payload.message,
@@ -230,6 +267,61 @@ function schedule_dismiss(id: number, ms: number) {
     setTimeout(() => dismissToast(id), ms);
 }
 
+// ---- 失败重试登记 ----
+
+interface PendingRetry {
+    matcher: (payload: ToastPayload) => boolean;
+    action: RetryAction;
+    expires_at: number;
+}
+
+/** 待认领动作的存活时间：任务迟迟未开始（如 invoke 直接失败）时自动丢弃 */
+const PENDING_RETRY_TTL_MS = 3 * 60 * 1000;
+
+let pending_retries: PendingRetry[] = [];
+
+/** 清掉过期条目，避免反复提交失败时无限堆积 */
+function prune_pending_retries(now: number): void {
+    pending_retries = pending_retries.filter((p) => p.expires_at > now);
+}
+
+/**
+ * 登记一个「失败可重试」的任务动作。
+ *
+ * 任务的 `installId` 由后端决定（实例创建时即实例目录名），前端提交时无从得知，
+ * 因此这里先用 `matcher` 认领对应的「开始」事件；认领成功后动作会挂到该次任务的
+ * Toast 条目上，任务以 error 结束时前端即展示「重试」按钮。
+ *
+ * 注意 `matcher` 会在每次「开始」事件上被调用，应尽量精确（版本 + 加载器 + 是否整合包，
+ * 或 addon 场景下直接比对 installId），避免认领到并发任务的条目。
+ */
+export function register_retry(
+    matcher: (payload: ToastPayload) => boolean,
+    run: () => Promise<void>,
+): void {
+    const now = Date.now();
+    prune_pending_retries(now);
+    pending_retries.push({
+        matcher,
+        action: { run },
+        expires_at: now + PENDING_RETRY_TTL_MS,
+    });
+}
+
+/** 为一次「开始」事件认领已登记的重试动作（一次性） */
+function claim_retry(payload: ToastPayload): RetryAction | undefined {
+    const now = Date.now();
+    prune_pending_retries(now);
+    const index = pending_retries.findIndex((p) => p.matcher(payload));
+    if (index < 0) return undefined;
+    return pending_retries.splice(index, 1)[0]!.action;
+}
+
+/** 该条目当前是否应展示重试按钮 */
+export function can_retry(item: ToastItem): boolean {
+    return !!item.retry && !!item.download?.finished && item.level === 'error';
+}
+
 function upsert_download(payload: ToastPayload) {
     if (payload.level === 'info') {
         // 下载开始：每个下载会话都新建独立条目，避免复用历史已结束条目导致状态错乱
@@ -243,6 +335,7 @@ function upsert_download(payload: ToastPayload) {
             versionId: payload.versionId,
             installId: payload.installId,
             download: create_download_state(payload),
+            retry: claim_retry(payload),
         };
         toasts.value.push(item);
         notifications.value.unshift(item);
@@ -258,10 +351,14 @@ function upsert_download(payload: ToastPayload) {
         active.download.title = payload.title;
         active.download.message = payload.message;
         active.download.finished = true;
+        // 带重试动作的失败条目常驻，交给用户决定何时重试或关闭；其余照常定时消失
+        if (can_retry(active)) {
+            return;
+        }
         schedule_dismiss(active.id, AUTO_DISMISS_MS[payload.level]);
         return;
     }
-    // 没有进行中条目（可能已在消息盒被移除）：仅保留一条记录
+    // 没有进行中条目（可能已在消息盒被移除，或应用重启后收到结束事件）：仅保留一条记录
     const item: ToastItem = {
         id: next_id++,
         level: payload.level,
@@ -272,6 +369,7 @@ function upsert_download(payload: ToastPayload) {
         versionId: payload.versionId,
         installId: payload.installId,
         download: create_download_state(payload),
+        retry: claim_retry(payload),
     };
     item.download!.finished = true;
     notifications.value.unshift(item);
@@ -395,6 +493,31 @@ function removeNotification(id: number) {
     toasts.value = toasts.value.filter((t) => t.id !== id);
 }
 
+/**
+ * 重试失败的任务：以完全相同的参数重新发起。
+ *
+ * 动作一次性消费（消费后按钮即消失，避免连点并发起多个任务）；重试产生的新任务会
+ * 带上新的重试动作，因此可以反复重试。
+ *
+ * 旧卡片在此收起，让位给重试后的新进度卡片（失败反复重试时不会把活动卡片挤出
+ * 可见区域）；该次失败仍保留在通知中心作为历史。
+ */
+async function retry_download(id: number): Promise<void> {
+    const item =
+        toasts.value.find((t) => t.id === id) ??
+        notifications.value.find((t) => t.id === id);
+    const action = item?.retry;
+    if (!item || !action) return;
+    item.retry = undefined;
+    dismissToast(id);
+    try {
+        await action.run();
+    } catch (e) {
+        // 失败原因已由后端事件气泡呈现，这里只留日志，避免同一条错误弹两次
+        console.error('重试任务失败:', e);
+    }
+}
+
 function markAllRead() {
     notifications.value = [];
 }
@@ -480,6 +603,7 @@ export function useToastStore() {
         pushToast,
         dismissToast,
         removeNotification,
+        retry_download,
         markAllRead,
         handleDownloadProgress,
         beginJdkDownload,

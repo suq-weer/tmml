@@ -2,8 +2,14 @@
 import "@mdui/icons/play-arrow.js";
 import "@mdui/icons/file-present.js";
 import { MinecraftInstance } from "../../libs/instance";
+import MCIcon from "../../assets/mc_icon.png";
 
-const props = defineProps<MinecraftInstance>();
+const props = defineProps<
+  MinecraftInstance & {
+    /** 自动识别到的实例图标（data URL）；为空时回退到默认图标 */
+    icon?: string | null;
+  }
+>();
 
 const emit = defineEmits<{
   (e: "launch", instance: MinecraftInstance): void;
@@ -15,7 +21,7 @@ const emit = defineEmits<{
     class="instance-once-list-item"
     @click="emit('launch', props)"
   >
-    <mdui-avatar src="/src/assets/mc_icon.png" slot="icon" class="icon" />
+    <mdui-avatar :src="props.icon || MCIcon" slot="icon" class="icon" />
     <div class="text">
       <p class="main-text">
         <b>{{ props.name }}</b>

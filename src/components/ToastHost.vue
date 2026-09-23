@@ -4,17 +4,18 @@ import '@mdui/icons/check-circle--outlined.js';
 import '@mdui/icons/warning--outlined.js';
 import '@mdui/icons/error--outlined.js';
 import '@mdui/icons/close.js';
+import '@mdui/icons/refresh.js';
 import { listen } from '@tauri-apps/api/event';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useRunningStore } from '../libs/running';
 import {
-    DownloadProgressPayload, JdkFinishedPayload, JdkProgressPayload, PHASE_LABELS,
+    can_retry, DownloadProgressPayload, JdkFinishedPayload, JdkProgressPayload, PHASE_LABELS,
     ToastItem, ToastLevel, ToastPayload, useToastStore,
 } from '../libs/toast';
 
 const {
     toasts, pushToast, dismissToast, handleDownloadProgress,
-    handleJdkProgress, finishJdkDownload,
+    handleJdkProgress, finishJdkDownload, retry_download,
 } = useToastStore();
 const { dockClearance } = useRunningStore();
 
@@ -143,6 +144,12 @@ function progress_percent(t: ToastItem): number {
                         <mdui-icon-close></mdui-icon-close>
                     </mdui-button-icon>
                 </div>
+                <div v-if="can_retry(t)" class="toast-actions">
+                    <mdui-button variant="tonal" @click="retry_download(t.id)">
+                        <mdui-icon-refresh slot="icon"></mdui-icon-refresh>
+                        重试
+                    </mdui-button>
+                </div>
                 <mdui-linear-progress
                     v-if="is_active_download(t)"
                     class="toast-bar"
@@ -215,6 +222,13 @@ function progress_percent(t: ToastItem): number {
 .toast-close {
     flex-shrink: 0;
     margin-top: -4px;
+}
+
+/* 失败后的「重试」动作行：右对齐，紧贴正文下方 */
+.toast-actions {
+    display: flex;
+    justify-content: flex-end;
+    padding: 0 12px 4px 16px;
 }
 
 .toast-bar {

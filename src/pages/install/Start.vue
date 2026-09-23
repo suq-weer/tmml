@@ -3,8 +3,14 @@ import "@mdui/icons/task-alt.js";
 import { computed, ref } from "vue";
 import { useRoute } from "vue-router";
 import StepActions from "./StepActions.vue";
-import { create_instance } from "../../libs/instance";
+import {
+  create_instance,
+  type InstanceConfig,
+  type LoaderRequest,
+} from "../../libs/instance";
 import { single_version_from_query } from "../../libs/install_wizard";
+import { modpack_context_from_query } from "../../libs/addon_wizard";
+import type { ModpackRequest } from "../../libs/content";
 import {
   build_instance_config,
   get_customize_values,
@@ -14,7 +20,7 @@ import {
 import { SUPPORTED_LOADERS, type LoaderId } from "../../libs/loader";
 import { get_loader_choice } from "../../libs/loader_choice";
 import { neo_forge_supported } from "../../libs/mc_version";
-import { useToastStore } from "../../libs/toast";
+import { register_retry, useToastStore } from "../../libs/toast";
 
 const route = useRoute();
 const { pushToast } = useToastStore();
@@ -24,6 +30,9 @@ const LOADER_KEY = "loader";
 const version = computed(() => single_version_from_query(route.query));
 const version_id = computed(() => String(version.value?.id ?? ""));
 const version_type = computed(() => String(version.value?.type ?? ""));
+
+/** 由整合包发起：提交时一并把整合包上下文交给后端，在原版+加载器之后应用 */
+const modpack = computed(() => modpack_context_from_query(route.query));
 
 const queryLoader = computed(() => {
   const value = route.query[LOADER_KEY];
@@ -67,23 +76,72 @@ const allowStart = computed(
     (!queryLoader.value || (!!choice.value && !!choice.value.version)),
 );
 
-/** 直接发起下载任务并放行提交页，不等待下载过程（进度由后端 toast 事件驱动） */
-function startTask(): boolean {
-  if (!version.value) return false;
+/** 一次提交用到的全部参数：重试时原样重放，保证与首次提交完全一致 */
+interface InstallRequest {
+  versionId: string;
+  instanceName: string;
+  config: InstanceConfig;
+  loader: LoaderRequest | null;
+  modpack: ModpackRequest | null;
+}
+
+/** 收集当前表单与向导状态，缺关键信息时返回 null */
+function build_request(): InstallRequest | null {
+  if (!version.value) return null;
   if (queryLoader.value && (!choice.value || !choice.value.version)) {
     pushToast({
       level: "warning",
       title: "加载器信息不完整",
       message: "请回到「环境配置」步骤重新选择加载器版本",
     });
-    return false;
+    return null;
   }
-  create_instance(
-    version_id.value,
-    instance_display_name(customize.value, version_id.value),
-    build_instance_config(customize.value),
-    choice.value ?? null,
-  ).catch((e) => {
+  return {
+    versionId: version_id.value,
+    instanceName: instance_display_name(customize.value, version_id.value),
+    config: build_instance_config(customize.value),
+    loader: choice.value ?? null,
+    modpack: modpack.value
+      ? {
+          source: modpack.value.source,
+          versionId: modpack.value.versionId,
+        }
+      : null,
+  };
+}
+
+/**
+ * 发起（或重试）下载任务。
+ *
+ * 每次提交都重新登记一次重试动作：任务以 error 结束时，通知卡片上会出现「重试」按钮，
+ * 点击即以同一份参数重新发起。`.tmml-part` 续传与「已存在文件跳过」使重试等价于断点续传，
+ * 不会把已下载的内容重来一遍。
+ *
+ * 认证用的匹配条件与后端开始事件携带的字段对齐（版本 + 是否整合包 + 加载器类型），
+ * 以免并发提交时认领到别人的 Toast 条目。
+ */
+async function submit(request: InstallRequest): Promise<void> {
+  register_retry(
+    (payload) =>
+      payload.versionId === request.versionId &&
+      (payload.isModpack ?? false) === !!request.modpack &&
+      (payload.loaderKind ?? null) === (request.loader?.kind ?? null),
+    () => submit(request),
+  );
+  await create_instance(
+    request.versionId,
+    request.instanceName,
+    request.config,
+    request.loader,
+    request.modpack,
+  );
+}
+
+/** 直接发起下载任务并放行提交页，不等待下载过程（进度由后端 toast 事件驱动） */
+function startTask(): boolean {
+  const request = build_request();
+  if (!request) return false;
+  submit(request).catch((e) => {
     pushToast({
       level: "error",
       title: "提交下载任务失败",
@@ -124,6 +182,10 @@ function startTask(): boolean {
           <div class="row">
             <span>游戏版本</span>
             <b>{{ version.id }}</b>
+          </div>
+          <div v-if="modpack" class="row">
+            <span>整合包</span>
+            <b>{{ modpack.title || modpack.versionId }}</b>
           </div>
           <div class="row">
             <span>模组加载器</span>

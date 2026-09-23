@@ -518,6 +518,8 @@ fn emit_toast(app: &AppHandle, level: &str, title: &str, message: String) {
         install_id: None,
         loader_kind: None,
         with_fabric_api: None,
+        content_kind: None,
+        is_modpack: None,
     };
     if let Err(e) = app.emit(crate::TOAST_EVENT, &payload) {
         tracing::warn!("发送 toast 事件失败: {}", e);

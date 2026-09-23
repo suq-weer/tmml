@@ -80,8 +80,11 @@ pub struct VersionPage {
     pub has_more: bool,
 }
 
-/// 联网拉取最新 version_manifest，写入内存缓存并落盘一份副本
-async fn refresh_manifest() -> anyhow::Result<deserializer::VersionManifest> {
+/// 联网拉取最新 version_manifest，写入内存缓存并落盘一份副本。
+///
+/// 对外暴露供「下载页刷新」强制重新获取；失败时不会改动既有缓存，
+/// 因此调用方可以继续使用上次成功拉取的清单。
+pub async fn refresh_manifest() -> anyhow::Result<deserializer::VersionManifest> {
     let data = fetch_and_parse_json::<deserializer::VersionManifest>(VERSION_MANIFEST)
         .await
         .map_err(|e| anyhow!("获取 version_manifest 失败: {}", e))?;

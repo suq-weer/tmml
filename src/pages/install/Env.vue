@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import "@mdui/icons/check.js";
+import "@mdui/icons/backpack.js";
+import "@mdui/icons/lock.js";
 import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import MCVerListOnce from "../../components/mc_versions/MCVerListOnce.vue";
 import LoaderListCard from "../../components/cards/LoaderListCard.vue";
 import StepActions from "./StepActions.vue";
 import { single_version_from_query } from "../../libs/install_wizard";
+import { modpack_context_from_query } from "../../libs/addon_wizard";
 import {
   SUPPORTED_LOADERS,
   list_loader_versions,
@@ -27,7 +30,16 @@ const version = computed(() => single_version_from_query(route.query));
 const version_id = computed(() => String(version.value?.id ?? ""));
 const version_type = computed(() => String(version.value?.type ?? ""));
 
+/** 由整合包发起的向导：Minecraft 版本与加载器均以整合包元数据为准并锁定 */
+const modpack = computed(() => modpack_context_from_query(route.query));
+
 const selectedKind = computed<LoaderId | null>(() => {
+  const forced = modpack.value?.loader;
+  if (forced) {
+    return SUPPORTED_LOADERS.some((l) => l.id === forced)
+      ? (forced as LoaderId)
+      : null;
+  }
   const v = route.query[LOADER_KEY];
   const value = typeof v === "string" ? v : Array.isArray(v) ? v[0] : null;
   if (typeof value !== "string") return null;
@@ -147,6 +159,15 @@ onMounted(() => {
 // | 交互 |
 
 function toggleLoader(id: LoaderId): void {
+  // 整合包已锁定加载器：不允许在向导中改动
+  if (modpack.value) {
+    pushToast({
+      level: "info",
+      title: "整合包已锁定加载器",
+      message: `当前整合包要求使用 ${modpack.value.loader}，无法在此更改`,
+    });
+    return;
+  }
   const disabled = is_loader_disabled(id);
   // 当前版本不支持时仍允许「取消」掉之前残留的选择
   const staleSelected =
@@ -194,11 +215,35 @@ const allowNext = computed(() => {
 const selectedVersionMeta = computed(() =>
   loaderVersions.value.find((v) => v.version === pickVersion.value),
 );
+
+/** 加载器区域的说明文案：整合包场景下强调锁定 */
+const loaderHint = computed(() => {
+  if (modpack.value) return "整合包已指定加载器，不可更改";
+  return loader.value
+    ? `已选择 ${loaderName.value}（再次点击可取消）`
+    : "未选择 · 点击下方卡片选择；不选将以纯净版安装";
+});
 </script>
 
 <template>
   <div class="env-step">
-    <section class="chunk">
+    <section v-if="modpack" class="chunk">
+      <mdui-card variant="outlined" class="modpack-banner float-hover-card">
+        <mdui-icon-backpack class="banner-icon"></mdui-icon-backpack>
+        <div class="banner-text">
+          <p class="banner-title">
+            正在安装整合包：{{ modpack.title || modpack.versionId }}
+          </p>
+          <sub class="banner-desc">
+            基线 Minecraft {{ modpack.mcVersion || version_id }} · 加载器
+            {{ modpack.loader }} · 来源
+            {{ modpack.source === "modrinth" ? "Modrinth" : "CurseForge" }}
+          </sub>
+        </div>
+      </mdui-card>
+    </section>
+
+    <section v-if="!modpack" class="chunk">
       <div class="chunk-head">
         <h3>已选游戏版本</h3>
       </div>
@@ -224,16 +269,22 @@ const selectedVersionMeta = computed(() =>
     <section class="chunk">
       <div class="chunk-head">
         <h3>模组加载器</h3>
-        <sub class="chunk-hint">
-          {{
-            loader
-              ? `已选择 ${loaderName}（再次点击可取消）`
-              : "未选择 · 点击下方卡片选择；不选将以纯净版安装"
-          }}
-        </sub>
+        <sub class="chunk-hint">{{ loaderHint }}</sub>
       </div>
 
-      <div class="loader-grid">
+      <div v-if="modpack" class="locked-loader">
+        <mdui-icon-lock class="locked-icon"></mdui-icon-lock>
+        <div class="locked-text">
+          <p class="locked-title">
+            由整合包锁定：{{ loaderName || modpack.loader }}
+          </p>
+          <sub class="locked-desc">
+            加载器版本会自动从适配 Minecraft {{ version_id }} 的版本中选取
+          </sub>
+        </div>
+      </div>
+
+      <div v-else class="loader-grid">
         <LoaderListCard
           v-for="item in SUPPORTED_LOADERS"
           :key="item.id"
@@ -350,6 +401,57 @@ const selectedVersionMeta = computed(() =>
 }
 
 .chunk-hint {
+  color: rgb(var(--mdui-color-on-surface-variant));
+}
+
+.modpack-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  padding: 0.9rem 1.1rem;
+}
+
+.banner-icon {
+  flex-shrink: 0;
+  font-size: 1.9rem;
+  color: rgb(var(--mdui-color-primary));
+}
+
+.banner-text {
+  min-width: 0;
+}
+
+.banner-title {
+  margin: 0;
+  font-weight: 600;
+}
+
+.banner-desc {
+  color: rgb(var(--mdui-color-on-surface-variant));
+}
+
+.locked-loader {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.9rem 1.1rem;
+  border: 1px solid rgb(var(--mdui-color-outline-variant));
+  border-radius: var(--mdui-shape-corner-large);
+  background-color: rgba(var(--mdui-color-surface-variant), 0.35);
+}
+
+.locked-icon {
+  flex-shrink: 0;
+  font-size: 1.5rem;
+  color: rgb(var(--mdui-color-primary));
+}
+
+.locked-title {
+  margin: 0;
+  font-weight: 600;
+}
+
+.locked-desc {
   color: rgb(var(--mdui-color-on-surface-variant));
 }
 

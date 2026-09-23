@@ -1,5 +1,4 @@
 <script lang="ts" setup>
-import { computed } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import RouteTransitionView from "../components/RouteTransitionView.vue";
 import { leaveCurrentSection } from "../libs/navigation";
@@ -17,23 +16,10 @@ import "@mdui/icons/tune.js";
 
 const route = useRoute();
 const router = useRouter();
-const { load, status } = useGlobalConfigStore();
+const { load } = useGlobalConfigStore();
 
 // 进入配置页即开始加载；各区分子页面在 loaded 为真后才挂载表单，确保初值正确回显
 void load();
-
-const status_text = computed(() => {
-  switch (status.value) {
-    case "saving":
-      return "正在保存…";
-    case "saved":
-      return "已保存";
-    case "error":
-      return "保存失败，请查看日志";
-    default:
-      return "";
-  }
-});
 
 function navigate(item: SettingsNavItem): void {
   router.push(item.path);
@@ -87,10 +73,6 @@ function goBack(): void {
 
       <aside class="column column-right">
         <RouteTransitionView />
-        <div v-if="status !== 'idle'" class="save-status" :class="status">
-          <span class="save-dot"></span>
-          <span>{{ status_text }}</span>
-        </div>
       </aside>
     </div>
   </div>

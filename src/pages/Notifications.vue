@@ -5,11 +5,13 @@ import "@mdui/icons/warning--outlined.js";
 import "@mdui/icons/error--outlined.js";
 import "@mdui/icons/close.js";
 import "@mdui/icons/arrow-back.js";
+import "@mdui/icons/refresh.js";
 import DownloadToastDetail from "../components/DownloadToastDetail.vue";
 import JdkToastDetail from "../components/JdkToastDetail.vue";
-import { ToastLevel, useToastStore } from "../libs/toast";
+import { can_retry, ToastLevel, useToastStore } from "../libs/toast";
 
-const { notifications, removeNotification, markAllRead } = useToastStore();
+const { notifications, removeNotification, retry_download, markAllRead } =
+  useToastStore();
 
 function level_icon(level: ToastLevel): string {
   switch (level) {
@@ -75,6 +77,16 @@ function fmt_time(ts: number): string {
           <p v-else-if="n.message" class="item-message">{{ n.message }}</p>
           <sub class="item-time">{{ fmt_time(n.timestamp) }}</sub>
         </div>
+        <mdui-button
+          v-if="can_retry(n)"
+          slot="end-icon"
+          class="item-retry"
+          variant="tonal"
+          @click="retry_download(n.id)"
+        >
+          <mdui-icon-refresh slot="icon"></mdui-icon-refresh>
+          重试
+        </mdui-button>
         <mdui-button-icon
           slot="end-icon"
           class="item-close"

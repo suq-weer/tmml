@@ -13,13 +13,19 @@ import Notifications from "./pages/Notifications.vue";
 import ProfileManagement from "./pages/ProfileManagement.vue";
 import Home from "./pages/Home.vue";
 import Download from "./pages/Download.vue";
-import ComingSoon from "./pages/ComingSoon.vue";
+import Content from "./pages/download/Content.vue";
 import Game from "./pages/download/Game.vue";
 import Install from "./pages/Install.vue";
 import InstallEnv from "./pages/install/Env.vue";
 import InstallCustomize from "./pages/install/Customize.vue";
 import InstallStart from "./pages/install/Start.vue";
 import InstallSubmitted from "./pages/install/Submitted.vue";
+import AddonInstall from "./pages/AddonInstall.vue";
+import AddonTarget from "./pages/addon/Target.vue";
+import AddonVersion from "./pages/addon/Version.vue";
+import AddonConfirm from "./pages/addon/Confirm.vue";
+import AddonSubmitted from "./pages/addon/Submitted.vue";
+import { ADDON_PREFIX, ADDON_SUBMITTED_PATH } from "./libs/addon_wizard";
 import Settings from "./pages/Settings.vue";
 import SettingsAppearance from "./pages/settings/Appearance.vue";
 import SettingsDownload from "./pages/settings/Download.vue";
@@ -57,15 +63,36 @@ const router = createRouter({
       children: [
         { path: "", redirect: { name: "download-game" } },
         { path: "game", name: "download-game", component: Game },
-        { path: "modpack", name: "download-modpack", component: ComingSoon },
-        { path: "mod", name: "download-mod", component: ComingSoon },
+        {
+          path: "modpack",
+          name: "download-modpack",
+          component: Content,
+          meta: { kind: "modpack" },
+        },
+        {
+          path: "mod",
+          name: "download-mod",
+          component: Content,
+          meta: { kind: "mod" },
+        },
         {
           path: "resourcepack",
           name: "download-resourcepack",
-          component: ComingSoon,
+          component: Content,
+          meta: { kind: "resourcepack" },
         },
-        { path: "shader", name: "download-shader", component: ComingSoon },
-        { path: "map", name: "download-map", component: ComingSoon },
+        {
+          path: "shader",
+          name: "download-shader",
+          component: Content,
+          meta: { kind: "shader" },
+        },
+        {
+          path: "map",
+          name: "download-map",
+          component: Content,
+          meta: { kind: "map" },
+        },
       ],
     },
     { path: "/notifications", component: Notifications },
@@ -90,6 +117,21 @@ const router = createRouter({
           path: "submitted",
           name: "install-submitted",
           component: InstallSubmitted,
+        },
+      ],
+    },
+    {
+      path: "/addon",
+      component: AddonInstall,
+      children: [
+        { path: "", redirect: { name: "addon-target" } },
+        { path: "target", name: "addon-target", component: AddonTarget },
+        { path: "version", name: "addon-version", component: AddonVersion },
+        { path: "confirm", name: "addon-confirm", component: AddonConfirm },
+        {
+          path: "submitted",
+          name: "addon-submitted",
+          component: AddonSubmitted,
         },
       ],
     },
@@ -130,11 +172,15 @@ const router = createRouter({
 
 trackHistory(router);
 
-// 离开向导“任务已提交”页（按钮 / AppBar 等任意入口）时，把整段 /install 历史摘除，
+// 离开向导“任务已提交”页（按钮 / AppBar 等任意入口）时，把整段向导历史摘除，
 // 让 router.back() 直接回到进入向导前的页面，而不是回到向导内部。
+// 实例创建向导（/install）与内容安装向导（/addon）同理。
 router.beforeEach((to, from) => {
   if (from.path === INSTALL_SUBMITTED_PATH && !to.path.startsWith("/install")) {
     rewindSectionCursor("/install");
+  }
+  if ((from.path === ADDON_SUBMITTED_PATH || from.path.startsWith(INSTALL_SUBMITTED_PATH)) && !to.path.startsWith(ADDON_PREFIX)) {
+    rewindSectionCursor(ADDON_PREFIX);
   }
   return true;
 });

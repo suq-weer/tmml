@@ -50,6 +50,11 @@ export async function fetch_mc_version_paged(size: number = 20, page: number = 1
     });
 }
 
+/** 强制重新拉取 Minecraft 版本清单（绕过缓存，并写回内存缓存与本地副本） */
+export function refresh_minecraft_versions(): Promise<void> {
+    return invoke<void>("refresh_minecraft_versions");
+}
+
 export function fetch_main_config(): Promise<MainConfig | null> {
     return invoke<MainConfig>("get_main_config")
         .then((cfg) => cfg)

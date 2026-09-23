@@ -38,6 +38,8 @@ import {
  *   两者都完成后，被点胶囊的占位才收窄消失。
  * - 层级：遮罩(2300) < Dock(2400) < 面板(2500) < 幽灵层(2550) < 共享图标(2600)。
  * - 展开不重排（排序不变）；收起时把该会话置顶，其余胶囊全部变小并缓动避让。
+ * - 面板内容区尺寸恒定（= 面板终态尺寸），形变期间只被面板裁剪、绝不随面板宽高重排：
+ *   内容不再「跟着胶囊宽度抖动」，也省掉每帧的整棵子树回流；内容的显隐一律走淡入淡出。
  */
 const {
   sessions,
@@ -154,6 +156,21 @@ function panelGeom(): IslandGeom {
     height: Math.max(260, vp.h - PANEL_MARGIN - PANEL_INSET_BOTTOM),
     radius: PANEL_RADIUS,
   };
+}
+
+/**
+ * 把内容区锁定到面板终态尺寸（幂等）。
+ *
+ * 面板在形变中从胶囊尺寸长/缩到终态，内容若是普通自适应盒子，就会跟着每一帧的宽高
+ * 变化重新折行 / 重排整棵子树（头像、统计卡、日志区都在里面）——既是「内容随胶囊宽度
+ * 抖动」的观感来源，也是形变卡顿的主因。固定尺寸后内容只被面板裁剪，形变退化为纯几何
+ * 动画；内容本身只用 opacity 淡入淡出，不再参与几何变化。
+ */
+function syncContentSize(g: IslandGeom = panelGeom()) {
+  const inner = innerEl.value;
+  if (!inner) return;
+  inner.style.width = `${g.width}px`;
+  inner.style.height = `${g.height}px`;
 }
 
 function pillElOf(id: number): HTMLElement | null {
@@ -484,6 +501,7 @@ async function playOpen(s: RunningSession, handoff: Handoff | null) {
   applyGeom(p, final);
   inner.style.transition = "none";
   inner.style.opacity = "0";
+  syncContentSize(final); // 内容区一次到位，之后不随面板宽高重排
 
   if (!handoff) {
     // 胶囊此刻已是「落点」：不可见、无过渡，几何即最终布局矩形
@@ -601,6 +619,7 @@ async function playSwitch(s: RunningSession, handoff: Handoff | null) {
   cancelAnims();
   inner.style.transition = "none";
   inner.style.opacity = "0";
+  syncContentSize(final); // 切换后仍是同一个终态尺寸，这里只是兜底对齐
   contentId.value = s.id;
   panelId.value = s.id;
   // 被点胶囊回到 Dock 作为空白占位；无起点（面板已开时从实例列表直接启动新会话）
@@ -923,9 +942,10 @@ function onResize() {
   vp.h = window.innerHeight;
   releaseDockWidth(); // 冻结的旧宽度在尺寸变化后已无意义
   updateDockClearance();
+  // 内容区尺寸恒定，窗口尺寸一变必须同步，否则内容会被裁掉或露出空白
+  syncContentSize();
   if (phase.value === "open" && panelEl.value) {
-    const g = panelGeom();
-    applyGeom(panelEl.value, g);
+    applyGeom(panelEl.value, panelGeom());
   }
 }
 
@@ -1067,9 +1087,18 @@ onBeforeUnmount(() => {
 }
 
 .island-content {
+  /*
+   * 内容区尺寸恒定 = 面板**终态**尺寸（行内 width/height 由 syncContentSize 写入），
+   * 因此形变期间它完全不随面板盒子的宽高变化重排，只被面板裁剪：
+   * - 视觉上：内容不再「跟着胶囊宽度抖动」，位置一次到位，显隐交给 opacity 淡入；
+   * - 性能上：省掉每一帧对整棵内容子树（头像 / 统计卡 / 日志区）的重新布局回流，
+   *   面板形变退化成纯几何动画（改 width/height + 裁剪），由合成器接管。
+   */
+  position: absolute;
+  left: 0;
+  top: 0;
   display: flex;
   flex-direction: column;
-  height: 100%;
   min-height: 0;
 }
 

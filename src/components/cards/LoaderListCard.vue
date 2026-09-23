@@ -40,8 +40,9 @@ function queryModderIcon(): string {
     variant="outlined"
     class="loader-card float-hover-card"
     :class="{ selected: props.selected, disabled: props.disabled }"
+    @click="toggle"
   >
-    <div class="head" :class="{ disabled: props.disabled }" @click="toggle">
+    <div class="head" :class="{ disabled: props.disabled }">
       <img class="head-icon" :src="queryModderIcon()" />
       <div class="head-text">
         <p class="head-name">{{ props.loader.name }}</p>
@@ -90,6 +91,7 @@ function queryModderIcon(): string {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  cursor: pointer;
 }
 
 .loader-card.selected {
@@ -106,7 +108,6 @@ function queryModderIcon(): string {
   align-items: center;
   gap: 0.75rem;
   padding: 0.75rem 1rem;
-  cursor: pointer;
 }
 
 .head.disabled {

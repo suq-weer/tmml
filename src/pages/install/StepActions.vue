@@ -6,7 +6,7 @@ import { useRoute, useRouter } from "vue-router";
 import {
   INSTALL_STEPS,
   INSTALL_SUBMITTED_PATH,
-  install_step_index,
+  type InstallStepMeta,
 } from "../../libs/install_wizard";
 
 const props = withDefaults(
@@ -16,20 +16,33 @@ const props = withDefaults(
     beforeNext?: () => boolean | Promise<boolean>;
     /** 提交中：控制前进按钮的 loading/禁用态（如开始下载） */
     nextPending?: boolean;
+    /** 步骤定义；默认沿用实例创建向导，附加项向导传入自己的步骤表 */
+    steps?: InstallStepMeta[];
+    /** 完成态跳转路径；默认实例创建向导的「任务已提交」页 */
+    submittedPath?: string;
   }>(),
-  { allowNext: true, beforeNext: undefined, nextPending: false },
+  {
+    allowNext: true,
+    beforeNext: undefined,
+    nextPending: false,
+    steps: () => INSTALL_STEPS,
+    submittedPath: INSTALL_SUBMITTED_PATH,
+  },
 );
 
 const route = useRoute();
 const router = useRouter();
 
-const index = computed(() => install_step_index(route.path));
-const finished = computed(() => index.value === INSTALL_STEPS.length - 1);
+const index = computed(() => {
+  const found = props.steps.findIndex((s) => s.path === route.path);
+  return found < 0 ? 0 : found;
+});
+const finished = computed(() => index.value === props.steps.length - 1);
 const prev = computed(() =>
-  index.value > 0 ? INSTALL_STEPS[index.value - 1] : null,
+  index.value > 0 ? props.steps[index.value - 1] : null,
 );
 const next = computed(() =>
-  finished.value ? null : INSTALL_STEPS[index.value + 1],
+  finished.value ? null : props.steps[index.value + 1],
 );
 
 function goPrev(): void {
@@ -53,7 +66,7 @@ async function goNext(): Promise<void> {
 async function goFinish(): Promise<void> {
   if (props.nextPending) return;
   if (!(await runGuard())) return;
-  router.push(INSTALL_SUBMITTED_PATH);
+  router.push(props.submittedPath);
 }
 </script>
 

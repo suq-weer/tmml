@@ -370,6 +370,7 @@ function major_label(entry: JavaInstallation): string {
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
+  flex: 0 0 100%;
   white-space: nowrap;
   font-size: 0.8125rem;
   color: rgb(var(--mdui-color-on-surface-variant));

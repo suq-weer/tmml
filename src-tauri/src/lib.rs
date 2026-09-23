@@ -3,6 +3,7 @@
 pub mod appfile;
 pub mod appearance;
 pub mod config;
+pub mod content;
 pub mod downloader;
 pub mod instance;
 pub mod java;
@@ -31,7 +32,7 @@ use crate::{
         deserializer,
         minecraft::{DownloadFinished, MinecraftDownloader, DOWNLOAD_FINISHED_EVENT},
         net,
-        provider::{get_minecraft_version_paged, VersionMode, VersionPage, VER_ALL},
+        provider::{get_minecraft_version_paged, refresh_manifest, VersionMode, VersionPage, VER_ALL},
     },
     util::theme_color_to_hex,
 };
@@ -40,8 +41,11 @@ use system_theme::SystemTheme;
 use tauri::Emitter;
 use tauri_plugin_tracing::LevelFilter;
 
-/// 进行中的下载取消标志，key 为版本号
-static DOWNLOAD_CANCELS: LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+/// 进行中的下载取消标志，key 为本次安装的唯一标识（install_id）
+///
+/// 原版实例创建与「附加项内容安装」共用本注册表，因此 `cancel_minecraft_download`
+/// 对两者都生效。
+pub(crate) static DOWNLOAD_CANCELS: LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// 首页「系统资源」卡片用：返回最近一次轮询间隔内的平均 CPU 占用与内存情况
@@ -92,6 +96,19 @@ async fn get_system_color() -> anyhow::Result<String, String> {
     );
     tracing::debug!("系统强调色: {}", accent_color);
     Ok(accent_color)
+}
+
+/// 强制重新拉取 Minecraft 版本清单（下载页「刷新」按钮使用）。
+///
+/// 平时版本列表优先复用启动时载入的内存/本地缓存，这里绕过缓存直接联网获取，
+/// 并把新清单同时写回内存缓存与本地 `version_manifest.json`，使后续分页查询
+/// （含 VER_ALL）都基于最新数据。失败时不改动既有缓存。
+#[tauri::command]
+async fn refresh_minecraft_versions() -> Result<(), String> {
+    refresh_manifest()
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("{:#}", e))
 }
 
 /// 分页获取我的世界版本列表
@@ -164,6 +181,13 @@ pub struct ToastPayload {
     /// 是否会在加载器安装后追加 Fabric API（仅 Fabric 生效）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with_fabric_api: Option<bool>,
+    /// 附加项内容安装的类型（"mod"/"resourcepack"/"shader"/"map"；实例创建为空），
+    /// 供前端只展示内容安装阶段
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_kind: Option<String>,
+    /// 本次实例创建是否会在安装完成后应用整合包内容
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_modpack: Option<bool>,
 }
 
 /// 下载指定版本的全部 Minecraft 文件并建立实例，全程通过 minecraft-download-progress 事件向前端推送进度。
@@ -176,8 +200,10 @@ async fn download_minecraft_version(
     instance_name: Option<String>,
     instance_config: Option<instance::InstanceConfig>,
     loader: Option<loader::LoaderRequest>,
+    modpack: Option<content::ModpackRequest>,
 ) -> Result<(), String> {
     let has_loader = loader.is_some();
+    let has_modpack = modpack.is_some();
     // 加载器类型/是否追加 Fabric API 在此刻即确定，随所有 toast 下发，
     // 使前端不必等加载器阶段产生进度才展示对应流程
     let loader_kind = loader.as_ref().map(|l| l.kind.as_str().to_string());
@@ -218,6 +244,8 @@ async fn download_minecraft_version(
             install_id: Some(install_id.clone()),
             loader_kind: loader_kind.clone(),
             with_fabric_api,
+            content_kind: None,
+            is_modpack: Some(has_modpack),
         },
     );
 
@@ -239,6 +267,7 @@ async fn download_minecraft_version(
         instance_config,
         &defaults,
         loader,
+        modpack,
     )
     .await;
     let cancelled = cancel.load(Ordering::Relaxed);
@@ -270,6 +299,8 @@ async fn download_minecraft_version(
                 install_id: Some(install_id.clone()),
                 loader_kind: loader_kind.clone(),
                 with_fabric_api,
+                content_kind: None,
+                is_modpack: Some(has_modpack),
             },
         )
     } else {
@@ -294,13 +325,17 @@ async fn download_minecraft_version(
                     install_id: Some(install_id.clone()),
                     loader_kind: loader_kind.clone(),
                     with_fabric_api,
+                    content_kind: None,
+                    is_modpack: Some(has_modpack),
                 },
             ),
             Err(e) => {
-                tracing::error!("下载 {} 失败: {}", version_id, e);
+                // `{:#}` 打印 anyhow 的完整因果链：只输出最外层 context 会把真正的
+                // 原因（HTTP 状态码 / 超时 / 解析失败）吞掉，导致日志无法定位问题
+                tracing::error!("下载 {} 失败: {:#}", version_id, e);
                 (
                     false,
-                    Some(e.to_string()),
+                    Some(format!("{:#}", e)),
                     ToastPayload {
                         level: "error".into(),
                         title: if has_loader {
@@ -308,12 +343,14 @@ async fn download_minecraft_version(
                         } else {
                             format!("下载失败 {}", version_id)
                         },
-                        message: Some(e.to_string()),
+                        message: Some(format!("{:#}", e)),
                         kind: Some("download".into()),
                         version_id: Some(version_id.clone()),
                         install_id: Some(install_id.clone()),
                         loader_kind: loader_kind.clone(),
                         with_fabric_api,
+                        content_kind: None,
+                        is_modpack: Some(has_modpack),
                     },
                 )
             }
@@ -335,7 +372,8 @@ async fn download_minecraft_version(
     }
 }
 
-/// 下载原版 ->（可选）安装加载器 -> 创建实例 的完整链路
+/// 下载原版 ->（可选）安装加载器 ->（可选）应用整合包 -> 创建实例 的完整链路
+#[allow(clippy::too_many_arguments)]
 async fn run_install_with_loader(
     downloader: &MinecraftDownloader,
     app: &tauri::AppHandle,
@@ -346,14 +384,16 @@ async fn run_install_with_loader(
     instance_config: Option<instance::InstanceConfig>,
     defaults: &instance::InstanceConfig,
     loader: Option<loader::LoaderRequest>,
+    modpack: Option<content::ModpackRequest>,
 ) -> anyhow::Result<()> {
     // 1. 下载原版
     let content = downloader.download_version(version_id).await?;
 
+    let dot_minecraft = dirs::dot_minecraft()?;
+    let game_dir = dot_minecraft.join("versions").join(dir_name);
+
     // 2. 安装加载器（若选择）
     if let Some(req) = loader {
-        let dot_minecraft = dirs::dot_minecraft()?;
-        let game_dir = dot_minecraft.join("versions").join(dir_name);
         let java_bin = {
             let cfg_java = instance_config.as_ref().and_then(|c| c.java_path.clone());
             cfg_java
@@ -382,7 +422,21 @@ async fn run_install_with_loader(
         .await?;
     }
 
-    // 3. 创建实例（注册到实例列表）
+    // 3. 应用整合包（若选择）：在原版与加载器就绪后，把整合包内容铺入同一实例目录
+    if let Some(req) = modpack {
+        content::modpack::apply(
+            app,
+            &game_dir,
+            req.source,
+            &req.version_id,
+            version_id,
+            dir_name,
+            cancel.clone(),
+        )
+        .await?;
+    }
+
+    // 4. 创建实例（注册到实例列表）
     instance::create(
         version_id,
         instance_name,
@@ -418,6 +472,93 @@ async fn cancel_minecraft_download(install_id: String) -> Result<(), String> {
 #[tauri::command]
 async fn list_instances() -> Result<Vec<instance::MinecraftInstance>, String> {
     instance::list().map_err(|e| e.to_string())
+}
+
+/// 获取全部实例（附带加载器探测结果），供附加项安装向导选择目标实例
+#[tauri::command]
+async fn list_instances_detailed() -> Result<Vec<instance::InstanceSummary>, String> {
+    instance::list_detailed().map_err(|e| e.to_string())
+}
+
+// | 内容下载（模组 / 整合包 / 资源包 / 光影 / 地图） |
+
+/// 搜索内容（分页）。`source` 目前仅 Modrinth 可用，CurseForge 会返回明确错误
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn search_content(
+    source: content::ContentSource,
+    kind: content::ContentKind,
+    query: Option<String>,
+    game_version: Option<String>,
+    loader: Option<String>,
+    sort: Option<String>,
+    offset: Option<u32>,
+    limit: Option<u32>,
+) -> Result<content::ContentPage, String> {
+    content::search(source, kind, query, game_version, loader, sort, offset, limit)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 列出某项目的全部版本（可按游戏版本 / 加载器过滤）
+#[tauri::command]
+async fn list_content_versions(
+    source: content::ContentSource,
+    kind: content::ContentKind,
+    project_id: String,
+    game_version: Option<String>,
+    loader: Option<String>,
+) -> Result<Vec<content::ContentVersion>, String> {
+    content::list_versions(source, kind, project_id, game_version, loader)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 读取单个内容版本详情
+#[tauri::command]
+async fn get_content_version(
+    source: content::ContentSource,
+    version_id: String,
+) -> Result<content::ContentVersion, String> {
+    content::get_version(source, version_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 递归解析所选版本的依赖，返回待安装文件清单
+#[tauri::command]
+async fn resolve_content_dependencies(
+    source: content::ContentSource,
+    kind: content::ContentKind,
+    version_id: String,
+    game_version: Option<String>,
+    loader: Option<String>,
+    include_optional: Option<bool>,
+) -> Result<Vec<content::InstallFile>, String> {
+    content::resolve_dependencies(
+        source,
+        kind,
+        version_id,
+        game_version,
+        loader,
+        include_optional.unwrap_or(false),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// 把内容文件安装进指定实例（复用同一套进度事件与取消机制）
+#[tauri::command]
+async fn install_content(
+    app: tauri::AppHandle,
+    instance_id: String,
+    kind: content::ContentKind,
+    files: Vec<content::InstallFile>,
+    install_id: String,
+) -> Result<(), String> {
+    content::install::install_content(app, instance_id, kind, files, install_id)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// 获取单个实例的完整信息（含配置），不存在返回 null
@@ -506,7 +647,10 @@ async fn get_last_launched_instance() -> Result<Option<runtime::LastLaunchedInst
         .map_err(|e| e.to_string())
 }
 
-/// 获取实例目录下的自定义图标（data URL），不存在返回 null
+/// 获取实例自动识别到的图标（data URL），不存在返回 null。
+///
+/// 图标来源为实例目录下的 `tmml_instance_icon.png`（如安装整合包时写入的项目图标），
+/// 前端在实例列表、启动会话与标题栏中直接取用。
 #[tauri::command]
 async fn get_instance_icon(dir_name: String) -> Result<Option<String>, String> {
     instance::get_instance_icon(&dir_name).map_err(|e| e.to_string())
@@ -696,14 +840,21 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_system_color,
             get_system_stats,
+            refresh_minecraft_versions,
             get_minecraft_version,
             get_version,
             download_minecraft_version,
             cancel_minecraft_download,
             list_loader_versions,
             list_instances,
+            list_instances_detailed,
             get_instance,
             update_instance,
+            search_content,
+            list_content_versions,
+            get_content_version,
+            resolve_content_dependencies,
+            install_content,
             list_game_profiles,
             create_game_profile,
             delete_game_profile,

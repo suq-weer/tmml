@@ -1,6 +1,9 @@
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use time::OffsetDateTime;
 
 use crate::appfile::dirs;
@@ -230,29 +233,160 @@ pub fn list() -> Result<Vec<MinecraftInstance>> {
     load_registry()
 }
 
-/// 读取实例目录下的自定义图标 versions/<dir>/tmml_instance_icon.png，转为 base64 data URL；不存在返回 None
+/// 实例图标文件名（置于 `versions/<dir>/` 下）。
+///
+/// 扩展名恒为 `.png`（读取方按固定路径查找），但实际内容也可能是 JPEG / WebP 等
+/// 格式（例如整合包图标只提供原图），因此读取时按魔数嗅探真实 MIME。
+pub const INSTANCE_ICON_FILE: &str = "tmml_instance_icon.png";
+
+/// 实例图标体积上限：避免把超大图片写进实例目录（Modrinth 图标通常在数百 KB 内）
+const MAX_INSTANCE_ICON_BYTES: usize = 4 * 1024 * 1024;
+
+/// 目录名是否可安全用作实例目录（挡掉路径穿越与空名）
+fn is_safe_dir_name(dir_name: &str) -> bool {
+    !dir_name.is_empty() && !dir_name.contains('/') && !dir_name.contains('\\') && !dir_name.contains("..")
+}
+
+/// 按魔数判断图片 MIME；不是已知图片格式时返回 None
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    None
+}
+
+/// 读取实例目录下的图标 `versions/<dir>/tmml_instance_icon.png`，转为 base64 data URL；不存在返回 None
 pub fn get_instance_icon(dir_name: &str) -> Result<Option<String>> {
     // 防止路径穿越
-    if dir_name.is_empty()
-        || dir_name.contains('/')
-        || dir_name.contains('\\')
-        || dir_name.contains("..")
-    {
+    if !is_safe_dir_name(dir_name) {
         return Ok(None);
     }
     let path = dirs::dot_minecraft()?
         .join("versions")
         .join(dir_name)
-        .join("tmml_instance_icon.png");
+        .join(INSTANCE_ICON_FILE);
     if !path.exists() {
         return Ok(None);
     }
     use base64::{engine::general_purpose, Engine as _};
     let data = fs::read(&path)?;
+    // 文件名是固定约定，真实格式以字节为准
+    let mime = image_mime(&data).unwrap_or("image/png");
     Ok(Some(format!(
-        "data:image/png;base64,{}",
+        "data:{};base64,{}",
+        mime,
         general_purpose::STANDARD.encode(data)
     )))
+}
+
+/// 把图标字节写入指定实例目录（覆盖已有图标），供下载流程直接落盘。
+///
+/// 只接受能被魔数识别为图片、且体积不超限的字节，避免把错误页 / 超大文件写进实例目录。
+pub fn write_instance_icon(game_dir: &Path, bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() {
+        bail!("图标内容为空");
+    }
+    if bytes.len() > MAX_INSTANCE_ICON_BYTES {
+        bail!(
+            "图标体积过大（{} 字节，上限 {} 字节）",
+            bytes.len(),
+            MAX_INSTANCE_ICON_BYTES
+        );
+    }
+    if image_mime(bytes).is_none() {
+        bail!("图标不是受支持的图片格式");
+    }
+    fs::create_dir_all(game_dir)
+        .with_context(|| format!("创建实例目录 {} 失败", game_dir.display()))?;
+    let path = game_dir.join(INSTANCE_ICON_FILE);
+    fs::write(&path, bytes).with_context(|| format!("写入实例图标 {} 失败", path.display()))?;
+    tracing::info!(icon = %path.display(), "已写入实例图标");
+    Ok(())
+}
+
+/// 实例目录：`.minecraft/versions/<dir>`（内容安装需据此定位 mods / resourcepacks 等)
+pub fn game_dir(instance_id: &str) -> Result<PathBuf> {
+    Ok(dirs::dot_minecraft()?
+        .join("versions")
+        .join(resolve_dir(instance_id)))
+}
+
+/// 加载器探测用的最小 version JSON 视图
+#[derive(serde::Deserialize)]
+struct LoaderProbe {
+    #[serde(default)]
+    libraries: Vec<LoaderProbeLib>,
+}
+
+#[derive(serde::Deserialize)]
+struct LoaderProbeLib {
+    #[serde(default)]
+    name: String,
+}
+
+/// 探测实例实际安装的模组加载器（`"fabric"` / `"neoforge"`；纯净原版返回 `None`）。
+///
+/// 加载器安装后会把库签名合并写入 `versions/<dir>/<version_id>.json`，因此读取其中
+/// libraries 的名称即可判断，无需改动注册表 schema，对历史实例同样有效。
+pub fn detect_loader(instance_id: &str) -> Option<String> {
+    let info = get(instance_id).ok()??;
+    let path = game_dir(instance_id)
+        .ok()?
+        .join(format!("{}.json", info.version_id));
+    let text = fs::read_to_string(path).ok()?;
+    let probe: LoaderProbe = serde_json::from_str(&text).ok()?;
+    for lib in &probe.libraries {
+        if lib.name.starts_with("net.fabricmc:fabric-loader") {
+            return Some("fabric".to_string());
+        }
+        if lib.name.starts_with("net.neoforged") {
+            return Some("neoforge".to_string());
+        }
+    }
+    None
+}
+
+/// 实例摘要（附带加载器探测结果），供「附加项安装向导」选择目标实例
+#[derive(serde::Serialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceSummary {
+    pub id: String,
+    pub version_id: String,
+    pub name: String,
+    pub path: String,
+    pub created_at: String,
+    /// `"fabric"` / `"neoforge"`；纯净原版为 `None`
+    pub loader: Option<String>,
+}
+
+/// 列出全部实例并附带加载器探测结果（一次调用返回，避免前端逐实例查询）
+pub fn list_detailed() -> Result<Vec<InstanceSummary>> {
+    Ok(list()?
+        .into_iter()
+        .map(|i| {
+            let loader = detect_loader(&i.id);
+            InstanceSummary {
+                id: i.id,
+                version_id: i.version_id,
+                name: i.name,
+                path: i.path,
+                created_at: i.created_at,
+                loader,
+            }
+        })
+        .collect())
 }
 
 /// 实例配置与全局默认托底合并：数组字段实例非空则用实例，否则用全局默认；分辨率为实例 or 全局默认
