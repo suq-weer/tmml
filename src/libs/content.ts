@@ -42,6 +42,7 @@ export interface ContentFile {
   filename: string;
   size: number;
   sha1: string | null;
+  sha512?: string | null;
   primary: boolean;
 }
 
@@ -65,6 +66,7 @@ export interface ContentVersion {
   datePublished: string;
   downloads: number;
   files: ContentFile[];
+  downloadUnavailableReason?: string | null;
   dependencies: ContentDependency[];
   projectTitle: string | null;
   iconUrl: string | null;
@@ -91,6 +93,19 @@ export interface ModpackRequest {
   versionId: string;
 }
 
+/** 整合包预检：在创建实例前读取并校验包内环境。 */
+export interface ModpackPreflight {
+  mcVersion: string;
+  loader: string;
+  loaderVersion: string;
+  name: string;
+  warnings: string[];
+}
+
+export function preflight_modpack(source: ContentSource, versionId: string): Promise<ModpackPreflight> {
+  return invoke<ModpackPreflight>("preflight_modpack", { source, versionId });
+}
+
 /** 实例摘要（含加载器探测结果） */
 export interface InstanceSummary {
   id: string;
@@ -115,12 +130,8 @@ export interface ContentSourceMeta {
 
 export const CONTENT_SOURCES: ContentSourceMeta[] = [
   { id: "modrinth", label: "Modrinth", available: true },
-  {
-    id: "curseforge",
-    label: "CurseForge",
-    available: false,
-    hint: "CurseForge 官方 API 需要申请 x-api-key，当前版本尚未接入",
-  },
+  // 这里只描述已实现的来源；运行时可用性由后端能力命令决定。
+  { id: "curseforge", label: "CurseForge", available: true },
 ];
 
 export interface ContentKindMeta {

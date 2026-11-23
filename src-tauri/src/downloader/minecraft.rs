@@ -18,6 +18,7 @@ use crate::{
         core,
         deserializer::{AssetsIndexContent, VersionContent},
         provider::{ensure_manifest_loaded, VER_ALL},
+        sources,
         urls::RESOURCES_API,
     },
     platform::{features_default, native_classifier_candidates, rules_allow},
@@ -30,7 +31,6 @@ pub use crate::downloader::core::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TaskKind {
-    VersionJson,
     ClientJar,
     Library,
     Native,
@@ -46,37 +46,6 @@ struct DownloadTask {
     sha1: Option<String>,
     size: u64,
     legacy: Option<PathBuf>,
-}
-
-// | 镜像 URL 重写 |
-
-/// 去掉 URL 的 scheme 与主机名，改用镜像前缀重写路径
-fn rewrite_path(official: &str, prefix: &str) -> String {
-    match official.split_once("://") {
-        Some((_, rest)) => match rest.split_once('/') {
-            Some((_, path)) => format!("{}/{}", prefix.trim_end_matches('/'), path),
-            None => prefix.trim_end_matches('/').to_string(),
-        },
-        None => official.to_string(),
-    }
-}
-
-/// 根据镜像配置将官方 URL 重写为镜像 URL；未配置镜像时原样返回
-fn resolve_url(mirror: Option<&str>, kind: TaskKind, official: &str, version_id: &str) -> String {
-    let Some(mirror) = mirror.filter(|m| !m.is_empty()) else {
-        return official.to_string();
-    };
-    let mirror = mirror.trim_end_matches('/');
-    match kind {
-        TaskKind::VersionJson => format!("{}/version/{}/json", mirror, version_id),
-        TaskKind::ClientJar => format!("{}/version/{}/client", mirror, version_id),
-        TaskKind::Library | TaskKind::Native => {
-            rewrite_path(official, &format!("{}/maven", mirror))
-        }
-        TaskKind::AssetsIndex => rewrite_path(official, mirror),
-        TaskKind::Logging => official.to_string(),
-        TaskKind::Asset => rewrite_path(official, &format!("{}/assets", mirror)),
-    }
 }
 
 // | 路径工具 |
@@ -118,10 +87,6 @@ impl MinecraftDownloader {
             cancel,
             dir_name,
         }
-    }
-
-    fn mirror(&self) -> Option<&str> {
-        self.config.mirror_url.as_deref()
     }
 
     fn concurrency(&self) -> usize {
@@ -177,12 +142,6 @@ impl MinecraftDownloader {
         version_id: &str,
         official_url: &str,
     ) -> Result<VersionContent> {
-        let url = resolve_url(
-            self.mirror(),
-            TaskKind::VersionJson,
-            official_url,
-            version_id,
-        );
         let dest = versions_dir(&self.dir_name)
             .await?
             .join(format!("{}.json", version_id));
@@ -194,7 +153,14 @@ impl MinecraftDownloader {
             1,
             0,
         );
-        core::download_to_file(&url, &dest, None, Some(&progress), Some(&self.cancel)).await?;
+        sources::download_to_file(
+            official_url,
+            &dest,
+            None,
+            Some(&progress),
+            Some(&self.cancel),
+        )
+        .await?;
         let bytes: Vec<u8> = fs::read(&dest).await?;
         let content: VersionContent =
             serde_json::from_slice(&bytes).context("解析 <version>.json 失败")?;
@@ -214,7 +180,7 @@ impl MinecraftDownloader {
             .join(format!("{}.jar", version_id));
         tasks.push(DownloadTask {
             kind: TaskKind::ClientJar,
-            url: resolve_url(self.mirror(), TaskKind::ClientJar, &client.url, version_id),
+            url: client.url.clone(),
             dest: jar_dest,
             sha1: Some(client.sha1.clone()),
             size: client.size,
@@ -228,7 +194,7 @@ impl MinecraftDownloader {
             let artifact = &library.downloads.artifact;
             tasks.push(DownloadTask {
                 kind: TaskKind::Library,
-                url: resolve_url(self.mirror(), TaskKind::Library, &artifact.url, version_id),
+                url: artifact.url.clone(),
                 dest: libraries_dir()?.join(&artifact.path),
                 sha1: Some(artifact.sha1.clone()),
                 size: artifact.size,
@@ -239,12 +205,7 @@ impl MinecraftDownloader {
                     if let Some(native) = classifiers.get(&key) {
                         tasks.push(DownloadTask {
                             kind: TaskKind::Native,
-                            url: resolve_url(
-                                self.mirror(),
-                                TaskKind::Native,
-                                &native.url,
-                                version_id,
-                            ),
+                            url: native.url.clone(),
                             dest: libraries_dir()?.join(&native.path),
                             sha1: Some(native.sha1.clone()),
                             size: native.size,
@@ -262,7 +223,7 @@ impl MinecraftDownloader {
             .join(format!("{}.json", index.id));
         tasks.push(DownloadTask {
             kind: TaskKind::AssetsIndex,
-            url: resolve_url(self.mirror(), TaskKind::AssetsIndex, &index.url, version_id),
+            url: index.url.clone(),
             dest: index_dest,
             sha1: Some(index.sha1.clone()),
             size: index.size,
@@ -273,12 +234,7 @@ impl MinecraftDownloader {
         let logging_dest = assets_dir()?.join("log_configs").join(&logging.file.id);
         tasks.push(DownloadTask {
             kind: TaskKind::Logging,
-            url: resolve_url(
-                self.mirror(),
-                TaskKind::Logging,
-                &logging.file.url,
-                version_id,
-            ),
+            url: logging.file.url.clone(),
             dest: logging_dest,
             sha1: Some(logging.file.sha1.clone()),
             size: logging.file.size,
@@ -401,7 +357,7 @@ impl MinecraftDownloader {
             return Ok(());
         }
 
-        core::download_to_file(
+        sources::download_to_file(
             &task.url,
             &task.dest,
             task.sha1.as_deref(),

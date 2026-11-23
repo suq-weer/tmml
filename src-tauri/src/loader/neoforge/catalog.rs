@@ -1,4 +1,4 @@
-//! NeoForge 版本目录：从官方 Maven 元数据按 Minecraft 版本筛选。
+//! NeoForge 版本目录：适配官方 Maven 与镜像 catalog，按 Minecraft 版本筛选。
 
 use anyhow::{Context, Result};
 
@@ -73,51 +73,115 @@ fn is_stable_release(version: &str) -> bool {
         .any(|s| lower.contains(s))
 }
 
-/// 拉取某 MC 版本的 NeoForge 构建列表（1.20.1 走旧 forge 制品线）
+/// 官方 Maven API 与 BMCLAPI 的 NeoForge catalog 使用不同响应结构。
+const MODERN_CATALOG: &str =
+    "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge";
+const LEGACY_CATALOG: &str =
+    "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/forge";
+
+fn normalize_versions(raw: Vec<String>, mc: &str) -> Vec<LoaderVersion> {
+    let prefix = if is_legacy_1201(mc) {
+        "1.20.1-".to_string()
+    } else if let Some(prefix) = modern_prefix(mc) {
+        format!("{}.", prefix)
+    } else {
+        return Vec::new();
+    };
+    let mut versions: Vec<_> = raw
+        .into_iter()
+        .filter(|v| v.starts_with(&prefix))
+        .map(|version| LoaderVersion {
+            stable: is_stable_release(&version),
+            version,
+        })
+        .collect();
+    versions.sort_by_key(|a| std::cmp::Reverse(numeric_tuple(&a.version)));
+    versions.dedup_by(|a, b| a.version == b.version);
+    versions
+}
+
+fn parse_maven(bytes: &[u8], mc: &str) -> Result<Vec<LoaderVersion>> {
+    let body: MavenVersions =
+        serde_json::from_slice(bytes).context("解析 NeoForge Maven 版本列表失败")?;
+    Ok(normalize_versions(body.versions, mc))
+}
+
+fn parse_bmclapi(bytes: &[u8], mc: &str) -> Result<Vec<LoaderVersion>> {
+    let entries: Vec<BmclapiVersion> =
+        serde_json::from_slice(bytes).context("解析 BMCLAPI NeoForge 版本列表失败")?;
+    let mut raw = Vec::new();
+    for entry in entries {
+        if is_legacy_1201(mc) {
+            // 显示用 version 是 47.x；installer Maven 坐标必须保留 MC 前缀。
+            let version = entry
+                .raw_version
+                .filter(|v| v.starts_with("1.20.1-"))
+                .or_else(|| {
+                    entry
+                        .version
+                        .as_ref()
+                        .filter(|v| v.starts_with("1.20.1-"))
+                        .cloned()
+                })
+                .or_else(|| {
+                    entry
+                        .version
+                        .filter(|v| v.starts_with("47."))
+                        .map(|v| format!("1.20.1-{}", v))
+                });
+            if let Some(version) = version {
+                raw.push(version);
+            }
+        } else if let Some(version) = entry.version.or(entry.raw_version) {
+            raw.push(version);
+        }
+    }
+    Ok(normalize_versions(raw, mc))
+}
+
+/// 拉取某 MC 版本的 NeoForge 构建列表（1.20.1 走旧 forge 制品线）。
 pub async fn list_versions(minecraft_version: &str) -> Result<Vec<LoaderVersion>> {
     if !mc_supports_neoforge(minecraft_version) {
         return Ok(Vec::new());
     }
-    if is_legacy_1201(minecraft_version) {
-        return list_legacy(minecraft_version).await;
-    }
-    let Some(prefix) = modern_prefix(minecraft_version) else {
-        return Ok(Vec::new());
+    let official = if is_legacy_1201(minecraft_version) {
+        LEGACY_CATALOG
+    } else {
+        MODERN_CATALOG
     };
-    let url = "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge";
-    let bytes = crate::loader::download::fetch_bytes(url).await?;
-    let body: MavenVersions =
-        serde_json::from_slice(&bytes).context("解析 NeoForge 版本列表失败")?;
-    let mut versions: Vec<LoaderVersion> = body
-        .versions
-        .iter()
-        .filter(|v| v.starts_with(&format!("{}.", prefix)))
-        .map(|v| LoaderVersion {
-            version: v.clone(),
-            stable: is_stable_release(v),
-        })
-        .collect();
-    versions.sort_by_key(|a| std::cmp::Reverse(numeric_tuple(&a.version)));
-    Ok(versions)
-}
-
-/// 1.20.1：net.neoforged:forge（NeoForge 前身制品线）
-async fn list_legacy(_mc: &str) -> Result<Vec<LoaderVersion>> {
-    let url = "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/forge";
-    let bytes = crate::loader::download::fetch_bytes(url).await?;
-    let body: MavenVersions =
-        serde_json::from_slice(&bytes).context("解析 NeoForge(Forge) 版本列表失败")?;
-    let mut versions: Vec<LoaderVersion> = body
-        .versions
-        .iter()
-        .filter(|v| v.starts_with("1.20.1-"))
-        .map(|v| LoaderVersion {
-            version: v.clone(),
-            stable: is_stable_release(v),
-        })
-        .collect();
-    versions.sort_by_key(|a| std::cmp::Reverse(numeric_tuple(&a.version)));
-    Ok(versions)
+    let source = crate::downloader::sources::snapshot().await.neoforge;
+    if matches!(
+        source.source,
+        crate::config::Source::Bmclapi | crate::config::Source::Custom
+    ) {
+        // 自定义 NeoForge 来源遵循 BMCLAPI 兼容接口，与 /maven 制品路由一致。
+        let base = if source.source == crate::config::Source::Bmclapi {
+            "https://bmclapi2.bangbang93.com".to_string()
+        } else {
+            crate::config::normalize_source_url(
+                source
+                    .custom_base_url
+                    .as_deref()
+                    .context("自定义 NeoForge 来源需要 URL")?,
+            )?
+        };
+        let url = format!("{}/neoforge/list/{}", base, minecraft_version);
+        let result = match crate::downloader::sources::fetch_bytes_direct(&url, &[]).await {
+            Ok(bytes) => parse_bmclapi(&bytes, minecraft_version),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(versions) => return Ok(versions),
+            Err(error) if source.fallback_to_official => {
+                tracing::warn!(%error, "BMCLAPI NeoForge catalog 失败，回退官方");
+            }
+            Err(error) => return Err(error),
+        }
+        let bytes = crate::downloader::sources::fetch_bytes_direct(official, &[]).await?;
+        return parse_maven(&bytes, minecraft_version);
+    }
+    let bytes = crate::loader::download::fetch_bytes(official).await?;
+    parse_maven(&bytes, minecraft_version)
 }
 
 #[derive(serde::Deserialize)]
@@ -125,9 +189,59 @@ struct MavenVersions {
     versions: Vec<String>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BmclapiVersion {
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    raw_version: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bmclapi_legacy_preserves_maven_raw_version() {
+        let versions = parse_bmclapi(br#"[{"version":"47.1.5","rawVersion":"1.20.1-47.1.5","installerPath":"ignored"},{"version":"47.1.106","rawVersion":"1.20.1-47.1.106"}]"#, "1.20.1").unwrap();
+        assert_eq!(versions[0].version, "1.20.1-47.1.106");
+        assert_eq!(versions[1].version, "1.20.1-47.1.5");
+    }
+
+    #[test]
+    fn bmclapi_modern_filters_sorts_and_marks_beta() {
+        let versions = parse_bmclapi(br#"[{"version":"21.1.9"},{"version":"21.10.1"},{"version":"21.1.100-beta"},{"version":"21.1.9"}]"#, "1.21.1").unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, "21.1.100-beta");
+        assert!(!versions[0].stable);
+        assert!(versions[1].stable);
+    }
+
+    #[test]
+    fn official_and_mirror_normalize_identically() {
+        let official = parse_maven(
+            br#"{"versions":["21.1.9","21.1.100-beta","20.6.1"]}"#,
+            "1.21.1",
+        )
+        .unwrap();
+        let mirror = parse_bmclapi(
+            br#"[{"version":"21.1.9"},{"version":"21.1.100-beta"},{"version":"20.6.1"}]"#,
+            "1.21.1",
+        )
+        .unwrap();
+        assert_eq!(
+            official
+                .iter()
+                .map(|v| (&v.version, v.stable))
+                .collect::<Vec<_>>(),
+            mirror
+                .iter()
+                .map(|v| (&v.version, v.stable))
+                .collect::<Vec<_>>()
+        );
+        assert!(parse_bmclapi(br#"{"error":"unavailable"}"#, "1.21.1").is_err());
+    }
 
     #[test]
     fn support_gate() {

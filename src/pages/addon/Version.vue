@@ -26,6 +26,8 @@ import {
   format_size,
   list_instances_detailed,
   resolve_content_dependencies,
+  preflight_modpack,
+  type ModpackPreflight,
 } from "../../libs/content";
 import { single_version_to_query } from "../../libs/install_wizard";
 import { useToastStore } from "../../libs/toast";
@@ -55,6 +57,8 @@ const dependencies = ref<InstallFile[]>([]);
 const excluded = ref<Set<string>>(new Set());
 const resolving = ref(false);
 const resolve_error = ref("");
+const modpack_preflight = ref<ModpackPreflight | null>(null);
+let selection_serial = 0;
 
 /** 目标实例的筛选条件：有加载器按加载器过滤，纯净版则不限制 */
 const filter_game_version = computed(() => instance.value?.versionId ?? "");
@@ -120,7 +124,10 @@ function apply_dependencies(list: InstallFile[]): void {
 }
 
 async function on_select(version: ContentVersion): Promise<void> {
+  const serial = ++selection_serial;
   selected_version.value = version;
+  modpack_preflight.value = null;
+  resolving.value = false;
   dependencies.value = [];
   excluded.value = new Set();
   resolve_error.value = "";
@@ -129,7 +136,19 @@ async function on_select(version: ContentVersion): Promise<void> {
     : null;
   cache_plan();
 
-  if (is_modpack.value || !context.value) return;
+  if (!context.value) return;
+  if (is_modpack.value) {
+    resolving.value = true;
+    try {
+      const info = await preflight_modpack(context.value.source, version.id);
+      if (serial === selection_serial) modpack_preflight.value = info;
+    } catch (e) {
+      if (serial === selection_serial) resolve_error.value = String(e);
+    } finally {
+      if (serial === selection_serial) resolving.value = false;
+    }
+    return;
+  }
   if (!main_file.value) {
     resolve_error.value = "该版本没有可下载文件";
     return;
@@ -184,15 +203,11 @@ const selected_size = computed(() =>
 );
 
 /** 整合包版本推导出的加载器（仅支持 Fabric / NeoForge） */
-const modpack_loader = computed(() => {
-  const version = selected_version.value;
-  if (!version) return "";
-  return version.loaders.find((l) => l === "fabric" || l === "neoforge") ?? "";
-});
+const modpack_loader = computed(() => modpack_preflight.value?.loader ?? "");
 
 const allow_next = computed(() => {
   if (!selected_version.value || !context.value) return false;
-  if (is_modpack.value) return modpack_loader.value !== "";
+  if (is_modpack.value) return !resolving.value && !!modpack_preflight.value && !resolve_error.value;
   if (!main_file.value || resolving.value) return false;
   return selected_files.value.length > 0;
 });
@@ -211,7 +226,9 @@ async function before_next(): Promise<boolean> {
       });
       return false;
     }
-    const mc_version = version.gameVersions[0] ?? "";
+    const info = modpack_preflight.value;
+    if (!info || resolving.value || resolve_error.value) return false;
+    const mc_version = info.mcVersion;
     if (!mc_version) {
       pushToast({ level: "warning", title: "整合包缺少游戏版本信息" });
       return false;
@@ -232,7 +249,8 @@ async function before_next(): Promise<boolean> {
           versionId: version.id,
           title: ctx.title,
           mcVersion: mc_version,
-          loader: modpack_loader.value,
+          loader: info.loader,
+          loaderVersion: info.loaderVersion,
         }),
       },
     });
@@ -317,13 +335,16 @@ onMounted(load_instance);
 
       <section v-if="is_modpack && selected_version" class="chunk">
         <mdui-card variant="outlined" class="modpack-plan float-hover-card">
+          <p v-if="resolving" class="plan-note">正在下载并预检整合包归档…</p>
+          <p v-if="resolve_error" class="danger">预检失败：{{ resolve_error }}</p>
+          <p v-for="warning in modpack_preflight?.warnings ?? []" :key="warning" class="plan-note">{{ warning }}</p>
           <div class="plan-row">
             <span>基线 Minecraft</span>
-            <b>{{ selected_version.gameVersions[0] ?? "未知" }}</b>
+            <b>{{ modpack_preflight?.mcVersion ?? "等待归档预检" }}</b>
           </div>
           <div class="plan-row">
             <span>加载器</span>
-            <b v-if="modpack_loader">{{ modpack_loader }}</b>
+            <b v-if="modpack_loader">{{ modpack_loader }} {{ modpack_preflight?.loaderVersion }}</b>
             <b v-else class="danger">不受支持（{{ selected_version.loaders.join("、") || "未知" }}）</b>
           </div>
           <div class="plan-row">

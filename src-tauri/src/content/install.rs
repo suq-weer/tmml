@@ -18,6 +18,7 @@ use crate::config::MainConfig;
 use crate::downloader::core::{
     self, DownloadFinished, DownloadPhase, PhaseProgress, DOWNLOAD_FINISHED_EVENT,
 };
+use crate::downloader::sources;
 use crate::instance;
 use crate::{ToastPayload, DOWNLOAD_CANCELS, TOAST_EVENT};
 
@@ -73,8 +74,7 @@ pub async fn install_files(
     let sub_dir = kind
         .install_dir()
         .ok_or_else(|| anyhow!("{} 不支持按文件安装", kind.label()))?;
-    let info = instance::get(instance_id)?
-        .ok_or_else(|| anyhow!("实例 {} 不存在", instance_id))?;
+    let info = instance::get(instance_id)?.ok_or_else(|| anyhow!("实例 {} 不存在", instance_id))?;
     let dir = instance::game_dir(instance_id)?.join(sub_dir);
     tokio::fs::create_dir_all(&dir)
         .await
@@ -136,7 +136,7 @@ async fn install_one(
         return Ok(());
     }
 
-    core::download_to_file(
+    sources::download_to_file(
         &file.url,
         &dest,
         file.sha1.as_deref(),
@@ -158,8 +158,8 @@ pub async fn install_content(
     files: Vec<InstallFile>,
     install_id: String,
 ) -> Result<()> {
-    let info = instance::get(&instance_id)?
-        .ok_or_else(|| anyhow!("实例 {} 不存在", instance_id))?;
+    let info =
+        instance::get(&instance_id)?.ok_or_else(|| anyhow!("实例 {} 不存在", instance_id))?;
     let version_id = info.version_id.clone();
     let count = files.len();
 
@@ -167,7 +167,12 @@ pub async fn install_content(
         TOAST_EVENT,
         &toast(
             "info",
-            format!("开始安装 {} 到实例「{}」（共 {} 个文件）", kind.label(), info.name, count),
+            format!(
+                "开始安装 {} 到实例「{}」（共 {} 个文件）",
+                kind.label(),
+                info.name,
+                count
+            ),
             None,
             &version_id,
             &install_id,
@@ -181,7 +186,15 @@ pub async fn install_content(
         .await
         .insert(install_id.clone(), cancel.clone());
 
-    let result = install_files(&app, &instance_id, kind, &files, &install_id, cancel.clone()).await;
+    let result = install_files(
+        &app,
+        &instance_id,
+        kind,
+        &files,
+        &install_id,
+        cancel.clone(),
+    )
+    .await;
     let cancelled = cancel.load(Ordering::Relaxed);
 
     // 仅当表中仍挂着本次的取消标志时才移除，避免并发安装误删他人的标志

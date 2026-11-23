@@ -10,9 +10,7 @@ use tauri::{AppHandle, Emitter};
 pub const MAIN_CONFIG_CHANGED_EVENT: &str = "main-config-changed";
 
 /// 全局外观方案（三选一，互斥）
-#[derive(
-    serde::Deserialize, serde::Serialize, Clone, Copy, Debug, Default, PartialEq, Eq,
-)]
+#[derive(serde::Deserialize, serde::Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AppearanceScheme {
     /// 默认：不叠加任何背景图与窗口特效
@@ -25,9 +23,7 @@ pub enum AppearanceScheme {
 }
 
 /// 标题栏高度变化（展开 20rem ↔ 收缩 4rem）时背景图的垂直对齐锚点
-#[derive(
-    serde::Deserialize, serde::Serialize, Clone, Copy, Debug, Default, PartialEq, Eq,
-)]
+#[derive(serde::Deserialize, serde::Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum BackgroundAnchor {
     #[default]
@@ -47,6 +43,8 @@ pub struct MainConfig {
     pub download_concurrency: u32,
     #[serde(default, alias = "mirror_url")]
     pub mirror_url: Option<String>,
+    #[serde(default, alias = "download_sources")]
+    pub download_sources: DownloadSources,
     /// 全局默认实例分辨率宽
     #[serde(default, alias = "default_width")]
     pub default_width: u32,
@@ -102,6 +100,125 @@ pub struct MainConfig {
     pub body_blur: u32,
 }
 
+/// 下载生态各自独立选择来源；密钥绝不进入配置或广播。
+#[derive(serde::Deserialize, serde::Serialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    #[default]
+    Official,
+    Bmclapi,
+    Mcim,
+    Custom,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SourceConfig {
+    pub source: Source,
+    pub custom_base_url: Option<String>,
+    pub fallback_to_official: bool,
+}
+
+impl Default for SourceConfig {
+    fn default() -> Self {
+        Self {
+            source: Source::Official,
+            custom_base_url: None,
+            fallback_to_official: true,
+        }
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DownloadSources {
+    pub minecraft: SourceConfig,
+    pub fabric: SourceConfig,
+    pub neoforge: SourceConfig,
+    pub modrinth: SourceConfig,
+    pub curseforge: SourceConfig,
+}
+
+pub fn normalize_source_url(raw: &str) -> Result<String> {
+    let url = reqwest::Url::parse(raw.trim())?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),
+        "来源 URL 必须为 http(s)"
+    );
+    anyhow::ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "来源 URL 不可包含凭据、query 或 fragment"
+    );
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+impl DownloadSources {
+    pub fn validate(&mut self) -> Result<()> {
+        for entry in [
+            &mut self.minecraft,
+            &mut self.fabric,
+            &mut self.neoforge,
+            &mut self.modrinth,
+            &mut self.curseforge,
+        ] {
+            if let Some(raw) = &entry.custom_base_url {
+                entry.custom_base_url = if raw.trim().is_empty() {
+                    None
+                } else {
+                    Some(normalize_source_url(raw)?)
+                };
+            }
+            anyhow::ensure!(
+                entry.source != Source::Custom || entry.custom_base_url.is_some(),
+                "自定义来源需要 URL"
+            );
+        }
+        anyhow::ensure!(
+            !matches!(self.minecraft.source, Source::Mcim)
+                && !matches!(self.fabric.source, Source::Mcim)
+                && !matches!(self.neoforge.source, Source::Mcim),
+            "MCIM 仅支持 Modrinth / CurseForge"
+        );
+        anyhow::ensure!(
+            !matches!(self.modrinth.source, Source::Bmclapi)
+                && !matches!(self.curseforge.source, Source::Bmclapi),
+            "BMCLAPI 不支持 Modrinth / CurseForge"
+        );
+        Ok(())
+    }
+}
+
+fn parse_config(text: &str) -> Result<MainConfig> {
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    let mut config: MainConfig = serde_json::from_value(value.clone())?;
+    if value.get("downloadSources").is_none() && value.get("download_sources").is_none() {
+        if let Some(raw) = config
+            .mirror_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let base = normalize_source_url(raw)?;
+            let source = if base == "https://bmclapi2.bangbang93.com" {
+                Source::Bmclapi
+            } else {
+                Source::Custom
+            };
+            let migrated = SourceConfig {
+                source,
+                custom_base_url: Some(base),
+                fallback_to_official: true,
+            };
+            // Legacy mirrorUrl only affected Minecraft; do not opt other ecosystems in.
+            config.download_sources.minecraft = migrated;
+        }
+    }
+    config.download_sources.validate()?;
+    Ok(config)
+}
+
 /// 布尔字段的默认值：兼容性检查默认开启
 fn default_true() -> bool {
     true
@@ -143,6 +260,7 @@ impl Default for MainConfig {
             accent_color: 0x4a92cb,
             download_concurrency: 16,
             mirror_url: None,
+            download_sources: DownloadSources::default(),
             default_width: 800,
             default_height: 600,
             default_jvm_args: Vec::new(),
@@ -191,7 +309,7 @@ fn load_from_disk() -> Result<MainConfig> {
         return Ok(defaults);
     }
     let data = std::fs::read_to_string(&path)?;
-    Ok(serde_json::from_str(&data)?)
+    parse_config(&data)
 }
 
 fn save_to_disk(config: &MainConfig) -> Result<()> {
@@ -325,7 +443,7 @@ async fn reload_from_disk(app: &AppHandle) {
 
 /// 用外部文本覆盖内存缓存；与缓存一致（自身写入的回声）或解析失败时返回 `None`
 async fn apply_external_text(text: &str) -> Option<MainConfig> {
-    let incoming: MainConfig = match serde_json::from_str(text) {
+    let incoming: MainConfig = match parse_config(text) {
         Ok(config) => config,
         Err(e) => {
             // 可能是写入中的半成品，忽略本次变化，等待下一次事件
@@ -344,4 +462,43 @@ async fn apply_external_text(text: &str) -> Option<MainConfig> {
     }
     guard.config = incoming.clone();
     Some(incoming)
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+    #[test]
+    fn migrates_only_when_new_field_is_absent() {
+        let legacy =
+            parse_config(r#"{"accentColor":1,"mirrorUrl":"https://bmclapi2.bangbang93.com/"}"#)
+                .unwrap();
+        assert_eq!(legacy.download_sources.minecraft.source, Source::Bmclapi);
+        assert_eq!(legacy.download_sources.fabric.source, Source::Official);
+        assert_eq!(legacy.download_sources.neoforge.source, Source::Official);
+        assert_eq!(legacy.download_sources.modrinth.source, Source::Official);
+        let explicit = parse_config(r#"{"accentColor":1,"mirrorUrl":"https://bmclapi2.bangbang93.com","downloadSources":{}}"#).unwrap();
+        assert_eq!(explicit.download_sources.fabric.source, Source::Official);
+        let value = serde_json::to_value(legacy).unwrap();
+        assert_eq!(value["downloadSources"]["minecraft"]["source"], "bmclapi");
+        assert!(value.to_string().find("TMML_CURSEFORGE_API_KEY").is_none());
+    }
+    #[test]
+    fn source_urls_reject_credentials_and_non_http() {
+        for raw in [
+            "file:///tmp/a",
+            "https://user:pass@example.com",
+            "https://example.com?q=1",
+            "https://example.com/#a",
+        ] {
+            assert!(normalize_source_url(raw).is_err(), "{raw}");
+        }
+        assert_eq!(
+            normalize_source_url(" https://example.com/base/ ").unwrap(),
+            "https://example.com/base"
+        );
+        assert_eq!(
+            MainConfig::default().download_sources,
+            DownloadSources::default()
+        );
+    }
 }

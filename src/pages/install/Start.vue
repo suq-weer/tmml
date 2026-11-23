@@ -50,7 +50,14 @@ const queryLoader = computed(() => {
 });
 
 /** 向导在 Env 步里提交的加载器选择（版本、附装项） */
-const choice = computed(() => get_loader_choice(version_id.value));
+const choice = computed<LoaderRequest | null>(() => {
+  const pack = modpack.value;
+  if (pack) {
+    if (!pack.loaderVersion || !SUPPORTED_LOADERS.some((l) => l.id === pack.loader)) return null;
+    return { kind: pack.loader as LoaderId, version: pack.loaderVersion, withFabricApi: false };
+  }
+  return get_loader_choice(version_id.value);
+});
 
 const loader = computed(() => {
   const kind = choice.value?.kind ?? (queryLoader.value?.id as LoaderId | undefined);
@@ -73,6 +80,7 @@ function arg_count(values: InstanceCustomizeValues, key: "jvmArgs" | "gameArgs" 
 const allowStart = computed(
   () =>
     !!version.value &&
+    (!modpack.value || !!choice.value) &&
     (!queryLoader.value || (!!choice.value && !!choice.value.version)),
 );
 
@@ -88,6 +96,10 @@ interface InstallRequest {
 /** 收集当前表单与向导状态，缺关键信息时返回 null */
 function build_request(): InstallRequest | null {
   if (!version.value) return null;
+  if (modpack.value && !choice.value) {
+    pushToast({ level: "warning", title: "整合包加载器信息缺失", message: "请返回整合包版本页重新预检" });
+    return null;
+  }
   if (queryLoader.value && (!choice.value || !choice.value.version)) {
     pushToast({
       level: "warning",

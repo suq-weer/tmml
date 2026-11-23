@@ -2,7 +2,14 @@
 import "@mdui/icons/search-off.js";
 import "@mdui/icons/cloud-off.js";
 import "@mdui/icons/refresh.js";
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch,
+} from "vue";
 import { useRouter } from "vue-router";
 import ContentFilterBar from "./ContentFilterBar.vue";
 import ContentHitCard from "./ContentHitCard.vue";
@@ -18,6 +25,7 @@ import {
 } from "../../libs/content";
 import { addon_context_to_query } from "../../libs/addon_wizard";
 import { useRefreshToken } from "../../libs/refresh";
+import { useDownloadSourceCapabilities } from "../../libs/query_backend";
 
 const props = defineProps<{ kind: ContentKind }>();
 
@@ -27,7 +35,11 @@ const PAGE_SIZE = 20;
 const backend_available =
   typeof (window as any).__TAURI_INTERNALS__ !== "undefined";
 
-const filters = ref<ContentFilters>(default_content_filters());
+const filters = ref<ContentFilters>({
+  ...default_content_filters(), source: props.kind === "map" ? "curseforge" : "modrinth",
+});
+const { capabilities, revision: source_revision, refresh: refresh_sources } = useDownloadSourceCapabilities();
+const sources_checked = ref(false);
 const hits = ref<ContentHit[]>([]);
 const total = ref(0);
 const hasMore = ref(true);
@@ -41,20 +53,27 @@ let request_token = 0;
 
 const sentinel = ref<HTMLElement | null>(null);
 let observer: IntersectionObserver | null = null;
+watch(sentinel, (element, previous) => {
+  if (previous) observer?.unobserve(previous);
+  if (element) observer?.observe(element);
+});
 
 const kind_meta = computed(() => content_kind_meta(props.kind));
 const source_meta = computed(() => content_source_meta(filters.value.source));
+const source_capability = computed(() => capabilities.value.find((item) => item.ecosystem === filters.value.source));
 const can_query = computed(
-  () => source_meta.value.available && kind_supported_by(props.kind, filters.value.source),
+  () => backend_available && sources_checked.value && source_capability.value?.available !== false &&
+    kind_supported_by(props.kind, filters.value.source),
 );
 
 /** 无法查询时的原因说明 */
 const blocked_reason = computed(() => {
-  if (!source_meta.value.available) {
-    return source_meta.value.hint ?? `${source_meta.value.label} 当前不可用`;
+  if (!sources_checked.value) return "正在检查来源能力…";
+  if (source_capability.value?.available === false) {
+    return source_capability.value.reason ?? `${source_meta.value.label} 当前不可用，请检查下载源设置`;
   }
   if (!kind_supported_by(props.kind, filters.value.source)) {
-    return `${source_meta.value.label} 暂不支持「${kind_meta.value.label}」类型，待接入 CurseForge 后可用`;
+    return `${source_meta.value.label} 暂不支持「${kind_meta.value.label}」类型，请切换到 CurseForge`;
   }
   return "";
 });
@@ -119,6 +138,14 @@ function open(hit: ContentHit): void {
 }
 
 watch(filters, reload, { deep: true });
+watch(() => props.kind, (kind) => {
+  filters.value = { ...filters.value, source: kind === "map" ? "curseforge" : filters.value.source };
+  void reload();
+});
+watch(source_revision, () => {
+  sources_checked.value = true;
+  void reload();
+});
 
 const refresh_token = useRefreshToken();
 
@@ -137,7 +164,7 @@ async function scroll_list_to_top(): Promise<void> {
 
 // 下载页「刷新」：保留当前筛选条件，重新获取该分区的内容
 watch(refresh_token, async () => {
-  await reload();
+  await refresh_sources();
   await scroll_list_to_top();
 });
 
@@ -151,7 +178,7 @@ onMounted(() => {
     );
     if (sentinel.value) observer.observe(sentinel.value);
   }
-  void reload();
+  if (backend_available) void refresh_sources();
 });
 
 onBeforeUnmount(() => {

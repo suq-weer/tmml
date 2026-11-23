@@ -49,8 +49,15 @@ async fn query_versions(minecraft_version: &str) -> Result<Vec<ModrinthVersion>>
         urlencoding(&game),
         urlencoding(loaders),
     );
-    let bytes = crate::loader::download::fetch_bytes(&url).await?;
-    serde_json::from_slice(&bytes).context("解析 Modrinth Fabric API 版本列表失败")
+    crate::downloader::sources::fetch_json(
+        &url,
+        &[(
+            "User-Agent",
+            concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
+        )],
+    )
+    .await
+    .context("解析 Modrinth Fabric API 版本列表失败")
 }
 
 fn urlencoding(s: &str) -> String {

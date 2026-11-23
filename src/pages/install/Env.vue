@@ -99,6 +99,17 @@ function commitChoice(): void {
 async function loadLoaderVersions(): Promise<void> {
   const mc = version_id.value;
   const kind = loader.value?.id;
+  if (modpack.value) {
+    ++loadSerial.value;
+    const exact = modpack.value.loaderVersion;
+    pickVersion.value = exact;
+    withFabricApi.value = false;
+    loadingVersions.value = false;
+    versionError.value = exact && kind ? "" : "整合包缺少受支持的精确加载器版本，请重新预检";
+    loaderVersions.value = exact && kind ? [{ version: exact, stable: true }] : [];
+    commitChoice();
+    return;
+  }
   if (!mc || !kind) {
     loaderVersions.value = [];
     pickVersion.value = "";
@@ -191,6 +202,7 @@ function toggleLoader(id: LoaderId): void {
 }
 
 function onPickVersion(value: string): void {
+  if (modpack.value) return;
   pickVersion.value = value;
   commitChoice();
 }
@@ -203,6 +215,7 @@ function onFabricApiToggle(e: Event): void {
 // 前进条件：选了加载器则必须等版本列表就绪并选中版本
 const allowNext = computed(() => {
   if (!version.value) return false;
+  if (modpack.value && (!loader.value || !modpack.value.loaderVersion)) return false;
   if (!loader.value) return true;
   return (
     !loadingVersions.value &&
@@ -279,7 +292,7 @@ const loaderHint = computed(() => {
             由整合包锁定：{{ loaderName || modpack.loader }}
           </p>
           <sub class="locked-desc">
-            加载器版本会自动从适配 Minecraft {{ version_id }} 的版本中选取
+            严格使用归档声明的精确版本 {{ modpack.loaderVersion || "缺失，请重新预检" }}，不会选择最新版本
           </sub>
         </div>
       </div>
@@ -340,6 +353,7 @@ const loaderHint = computed(() => {
               type="button"
               class="version-item"
               :class="{ active: v.version === pickVersion }"
+              :disabled="!!modpack"
               @click="onPickVersion(v.version)"
             >
               <span class="version-id">{{ v.version }}</span>
@@ -353,7 +367,7 @@ const loaderHint = computed(() => {
             </button>
           </div>
 
-          <div v-if="loader.id === 'fabric'" class="api-row">
+          <div v-if="loader.id === 'fabric' && !modpack" class="api-row">
             <mdui-switch
               :checked="withFabricApi"
               @change="onFabricApiToggle"

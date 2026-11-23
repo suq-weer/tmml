@@ -386,6 +386,15 @@ async fn run_install_with_loader(
     loader: Option<loader::LoaderRequest>,
     modpack: Option<content::ModpackRequest>,
 ) -> anyhow::Result<()> {
+    // Preflight before downloading/writing vanilla or loader files. Never trust
+    // catalogue tags or a client-selected latest loader for a modpack install.
+    let prepared = if let Some(req) = &modpack {
+        let pack = content::modpack::prepare(req.source, &req.version_id, Some(cancel)).await?;
+        content::modpack::validate_selection(&pack.info, version_id, loader.as_ref())?;
+        Some(pack)
+    } else {
+        None
+    };
     // 1. 下载原版
     let content = downloader.download_version(version_id).await?;
 
@@ -423,12 +432,11 @@ async fn run_install_with_loader(
     }
 
     // 3. 应用整合包（若选择）：在原版与加载器就绪后，把整合包内容铺入同一实例目录
-    if let Some(req) = modpack {
+    if let Some(pack) = prepared {
         content::modpack::apply(
             app,
             &game_dir,
-            req.source,
-            &req.version_id,
+            pack,
             version_id,
             dir_name,
             cancel.clone(),
@@ -523,6 +531,16 @@ async fn get_content_version(
     content::get_version(source, version_id)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preflight_modpack(
+    source: content::ContentSource,
+    version_id: String,
+) -> Result<content::modpack::ModpackPreflight, String> {
+    content::modpack::preflight(source, &version_id)
+        .await
+        .map_err(|e| format!("{e:#}"))
 }
 
 /// 递归解析所选版本的依赖，返回待安装文件清单
@@ -662,6 +680,11 @@ async fn get_main_config() -> Result<MainConfig, String> {
     Ok(MainConfig::get().await)
 }
 
+#[tauri::command]
+async fn get_download_source_capabilities() -> Vec<downloader::sources::SourceCapability> {
+    downloader::sources::capabilities().await
+}
+
 /// 主配置的局部更新字段
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -669,6 +692,7 @@ struct MainConfigUpdate {
     accent_color: Option<u32>,
     download_concurrency: Option<u32>,
     mirror_url: Option<String>,
+    download_sources: Option<config::DownloadSources>,
     default_width: Option<u32>,
     default_height: Option<u32>,
     default_jvm_args: Option<Vec<String>>,
@@ -692,8 +716,17 @@ struct MainConfigUpdate {
 
 /// 修改主配置并持久化，仅更新传入的字段
 #[tauri::command]
-async fn set_main_config(update: MainConfigUpdate) -> Result<MainConfig, String> {
+async fn set_main_config(mut update: MainConfigUpdate) -> Result<MainConfig, String> {
+    if let Some(sources) = update.download_sources.as_mut() {
+        sources.validate().map_err(|e| e.to_string())?;
+    }
+    if let Some(mirror) = update.mirror_url.as_ref().filter(|s| !s.trim().is_empty()) {
+        config::normalize_source_url(mirror).map_err(|e| e.to_string())?;
+    }
     MainConfig::update(|config| {
+        if let Some(sources) = update.download_sources {
+            config.download_sources = sources;
+        }
         if let Some(color) = update.accent_color {
             config.accent_color = color;
         }
@@ -853,6 +886,7 @@ pub fn run() {
             search_content,
             list_content_versions,
             get_content_version,
+            preflight_modpack,
             resolve_content_dependencies,
             install_content,
             list_game_profiles,
@@ -866,6 +900,7 @@ pub fn run() {
             launcher::launch_minecraft,
             launcher::stop_minecraft_session,
             get_main_config,
+            get_download_source_capabilities,
             set_main_config,
             list_local_javas,
             download_jdk,

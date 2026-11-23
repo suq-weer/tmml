@@ -37,6 +37,10 @@
 - [ ] Modrinth api 适配
 - [ ] Curseforge api 适配
 
+## 下载源与中国镜像
+
+Minecraft、Fabric、NeoForge、Modrinth 与 CurseForge 可在「设置 → 下载」分别选择官方或兼容镜像。镜像 API、服务限制、CurseForge 官方 key 与 MCIM 接入登记要求见 [下载源说明](docs/download-sources.md)。
+
 ## 推荐的 IDE 配置
 
 本项目建议使用 [VS Code](https://code.visualstudio.com/) 开发，安装工作区所有的建议插件可获得最佳开发体验。

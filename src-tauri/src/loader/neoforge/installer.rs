@@ -56,8 +56,7 @@ async fn read_zip_entry(path: &std::path::Path, entry_name: &str) -> Result<Vec<
     let bytes = tokio::fs::read(path)
         .await
         .with_context(|| format!("读取 {} 失败", path.display()))?;
-    let mut archive =
-        zip::ZipArchive::new(std::io::Cursor::new(bytes)).context("解析 zip 失败")?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).context("解析 zip 失败")?;
     let normalized: String = entry_name.trim_start_matches('/').replace('\\', "/");
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
@@ -359,4 +358,15 @@ pub async fn install(
         game_args,
         java_major,
     })
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::installer_url;
+
+    #[test]
+    fn installer_keeps_canonical_official_coordinates() {
+        assert_eq!(installer_url("1.20.1", "1.20.1-47.1.5"), "https://maven.neoforged.net/releases/net/neoforged/forge/1.20.1-47.1.5/forge-1.20.1-47.1.5-installer.jar");
+        assert_eq!(installer_url("1.21.1", "21.1.9"), "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.9/neoforge-21.1.9-installer.jar");
+    }
 }

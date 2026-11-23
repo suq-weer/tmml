@@ -12,9 +12,12 @@ import {
   type AppearanceScheme,
   type BackgroundAnchor,
   type MainConfig,
+  type DownloadSources,
+  type DownloadSource,
   fetch_main_config,
   fetch_system_color,
   save_main_config,
+  refresh_download_source_capabilities,
 } from "./query_backend";
 import { useToastStore } from "./toast";
 import { apply_appearance, MAX_BACKGROUND_BLUR } from "./appearance";
@@ -80,34 +83,59 @@ export const APPEARANCE_SCHEMA = {
   ],
 } as const satisfies FormSchema;
 
+export const DOWNLOAD_ECOSYSTEMS = [
+  { id: "minecraft", label: "Minecraft", mirror: "bmclapi" },
+  { id: "fabric", label: "Fabric", mirror: "bmclapi" },
+  { id: "neoforge", label: "NeoForge", mirror: "bmclapi" },
+  { id: "modrinth", label: "Modrinth", mirror: "mcim" },
+  { id: "curseforge", label: "CurseForge", mirror: "mcim" },
+] as const;
+
+type Ecosystem = typeof DOWNLOAD_ECOSYSTEMS[number]["id"];
+type DownloadSourceValues = Record<`${Ecosystem}Source` | `${Ecosystem}CustomBaseUrl`, string> &
+  Record<`${Ecosystem}FallbackToOfficial`, boolean>;
+
 export const DOWNLOAD_SCHEMA = {
   sections: [
     {
       title: "下载",
       desc: "控制资源文件的下载方式",
+      fields: [{
+        kind: "number", key: "downloadConcurrency", label: "下载并发数",
+        desc: "同时进行的下载任务数，建议 8~32", integer: true,
+        min: 1, default: 16, suffix: "个",
+      }],
+    },
+    ...DOWNLOAD_ECOSYSTEMS.map(({ id, label, mirror }) => ({
+      title: `${label} 下载源`,
+      desc: mirror === "mcim"
+        ? "启动器需登记；内容缓存可能滞后，未命中时可选择回退官方。"
+        : "独立设置元数据与文件下载来源，默认使用官方。",
       fields: [
         {
-          kind: "number",
-          key: "downloadConcurrency",
-          label: "下载并发数",
-          desc: "同时进行的下载任务数，建议 8~32",
-          integer: true,
-          min: 1,
-          default: 16,
-          suffix: "个",
+          kind: "enum", key: `${id}Source`, label: "来源", default: "official",
+          options: [
+            { value: "official", label: "官方" },
+            { value: mirror, label: mirror === "bmclapi" ? "BMCLAPI" : "MCIM" },
+            { value: "custom", label: "自定义" },
+          ],
         },
         {
-          kind: "text",
-          key: "mirrorUrl",
-          label: "镜像源地址",
-          desc: "留空则使用官方源",
-          placeholder: "例如：https://bmclapi2.bangbang93.com",
-          full: true,
+          kind: "text", key: `${id}CustomBaseUrl`, label: "自定义基址",
+          desc: "填写与所选生态兼容的服务基址（HTTP / HTTPS）",
+          placeholder: "https://mirror.example.com", default: "", full: true,
         },
-      ],
-    },
+        {
+          kind: "boolean", key: `${id}FallbackToOfficial`, label: "失败时回退官方",
+          desc: id === "curseforge"
+            ? "官方 API 需在启动 TMML 前设置 TMML_CURSEFORGE_API_KEY 环境变量；密钥不在界面保存。"
+            : "镜像不可用或资源未缓存时，尝试官方来源。",
+          default: true,
+        },
+      ] satisfies FieldSpec[],
+    })),
   ],
-} as const satisfies FormSchema;
+} satisfies FormSchema;
 
 export const LAUNCH_SCHEMA = {
   sections: [
@@ -309,7 +337,7 @@ export const THEME_FIELDS: readonly FieldSpec[] = [
 
 /** 由各分区 schema 汇总出的完整表单值类型 */
 export type GlobalConfigValues = FormValues<typeof APPEARANCE_SCHEMA> &
-  FormValues<typeof DOWNLOAD_SCHEMA> &
+  DownloadSourceValues & { downloadConcurrency: number | null } &
   FormValues<typeof LAUNCH_SCHEMA> &
   FormValues<typeof DISPLAY_SCHEMA> &
   FormValues<typeof JAVA_SCHEMA> & {
@@ -376,11 +404,22 @@ let remote_pending = false;
 /** 是否已注册远端配置变更监听（应用级只需一次） */
 let accent_bootstrapped = false;
 
+function download_values(cfg: MainConfig): DownloadSourceValues {
+  const result: Record<string, unknown> = {};
+  for (const { id } of DOWNLOAD_ECOSYSTEMS) {
+    const source = cfg.downloadSources?.[id];
+    result[`${id}Source`] = source?.source ?? "official";
+    result[`${id}CustomBaseUrl`] = source?.customBaseUrl ?? "";
+    result[`${id}FallbackToOfficial`] = source?.fallbackToOfficial ?? true;
+  }
+  return result as DownloadSourceValues;
+}
+
 function values_from_config(cfg: MainConfig): GlobalConfigValues {
   return {
     accentColor: u32_to_hex(cfg.accentColor ?? DEFAULT_ACCENT),
     downloadConcurrency: cfg.downloadConcurrency ?? 16,
-    mirrorUrl: cfg.mirrorUrl ?? "",
+    ...download_values(cfg),
     defaultWidth: cfg.defaultWidth ?? 800,
     defaultHeight: cfg.defaultHeight ?? 600,
     defaultJvmArgs: cfg.defaultJvmArgs ?? [],
@@ -448,10 +487,24 @@ function build_patch(
   const patch: Record<string, unknown> = {};
   const cur = current as Record<string, unknown>;
   const old = base as Record<string, unknown>;
+  const source_keys = DOWNLOAD_ECOSYSTEMS.flatMap(({ id }) =>
+    [`${id}Source`, `${id}CustomBaseUrl`, `${id}FallbackToOfficial`]);
   for (const field of ALL_FIELDS) {
+    if (source_keys.includes(field.key)) continue;
     if (same_value(cur[field.key], old[field.key])) continue;
     const value = to_backend_value(field, cur[field.key]);
     if (value !== undefined) patch[field.key] = value;
+  }
+  if (source_keys.some((key) => !same_value(cur[key], old[key]))) {
+    const sources = {} as DownloadSources;
+    for (const { id } of DOWNLOAD_ECOSYSTEMS) {
+      sources[id] = {
+        source: current[`${id}Source`] as DownloadSource,
+        customBaseUrl: current[`${id}CustomBaseUrl`].trim() || null,
+        fallbackToOfficial: current[`${id}FallbackToOfficial`],
+      };
+    }
+    patch.downloadSources = sources;
   }
   return patch;
 }
@@ -597,6 +650,7 @@ export function bootstrap_accent(): void {
   accent_bootstrapped = true;
 
   listen<MainConfig>(MAIN_CONFIG_CHANGED_EVENT, (event) => {
+    void refresh_download_source_capabilities();
     on_remote_config(event.payload);
   }).catch((e) => console.error("监听配置变更事件失败:", e));
 

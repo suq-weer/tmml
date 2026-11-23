@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { ref } from "vue";
 import { VersionMode, VersionPage } from "./mc_version";
 
 /** 全局外观方案（与后端 `AppearanceScheme` 对齐） */
@@ -7,11 +8,29 @@ export type AppearanceScheme = "none" | "custom" | "transparent";
 /** 标题栏背景图的垂直对齐锚点（与后端 `BackgroundAnchor` 对齐） */
 export type BackgroundAnchor = "top" | "center" | "bottom";
 
+export type DownloadSource = "official" | "bmclapi" | "mcim" | "custom";
+
+export interface SourceConfig {
+    source: DownloadSource;
+    customBaseUrl: string | null;
+    fallbackToOfficial: boolean;
+}
+
+export interface DownloadSources {
+    minecraft: SourceConfig;
+    fabric: SourceConfig;
+    neoforge: SourceConfig;
+    modrinth: SourceConfig;
+    curseforge: SourceConfig;
+}
+
 /** 后端 MainConfig（src-tauri/src/config.rs）的 IPC 形态：camelCase */
 export interface MainConfig {
     accentColor: number;
     downloadConcurrency: number;
-    mirrorUrl: string | null;
+    downloadSources?: DownloadSources;
+    /** @deprecated 仅兼容旧测试页面；正式设置使用 downloadSources。 */
+    mirrorUrl?: string | null;
     defaultWidth?: number;
     defaultHeight?: number;
     defaultJvmArgs?: string[];
@@ -72,9 +91,48 @@ export function fetch_system_color(): Promise<string | null> {
     });
 }
 
+export interface DownloadSourceCapability {
+    ecosystem: keyof DownloadSources;
+    source: string;
+    available: boolean;
+    reason: string | null;
+}
+
+const source_capabilities = ref<DownloadSourceCapability[]>([]);
+const source_capabilities_error = ref("");
+const source_revision = ref(0);
+let capability_token = 0;
+
+export async function refresh_download_source_capabilities(): Promise<void> {
+    const token = ++capability_token;
+    try {
+        const result = await invoke<DownloadSourceCapability[]>("get_download_source_capabilities");
+        if (token !== capability_token) return;
+        source_capabilities.value = result;
+        source_capabilities_error.value = "";
+    } catch (error) {
+        if (token !== capability_token) return;
+        source_capabilities.value = [];
+        source_capabilities_error.value = String(error);
+    }
+    if (token === capability_token) source_revision.value++;
+}
+
+export function useDownloadSourceCapabilities() {
+    return {
+        capabilities: source_capabilities,
+        error: source_capabilities_error,
+        revision: source_revision,
+        refresh: refresh_download_source_capabilities,
+    };
+}
+
 export function save_main_config(partial: Partial<MainConfig>): Promise<MainConfig> {
     // Tauri 命令按参数名取值：后端签名为 `set_main_config(update: MainConfigUpdate)`
-    return invoke<MainConfig>("set_main_config", { update: partial });
+    return invoke<MainConfig>("set_main_config", { update: partial }).then((cfg) => {
+        void refresh_download_source_capabilities();
+        return cfg;
+    });
 }
 
 /** 导入背景图：后端校验后复制到 backgrounds/ 目录，返回文件名 */

@@ -146,6 +146,8 @@ export interface ModpackContext {
   mcVersion: string;
   /** 整合包使用的加载器（仅 fabric / neoforge 受支持） */
   loader: string;
+  /** 归档预检解析出的精确加载器版本，不得回退到最新版本 */
+  loaderVersion: string;
 }
 
 const MP = {
@@ -153,6 +155,7 @@ const MP = {
   versionId: "mpVersion",
   title: "mpTitle",
   loader: "mpLoader",
+  loaderVersion: "mpLoaderVersion",
 } as const;
 
 export function modpack_context_to_query(
@@ -163,6 +166,7 @@ export function modpack_context_to_query(
     [MP.versionId]: ctx.versionId,
     [MP.title]: ctx.title,
     [MP.loader]: ctx.loader,
+    [MP.loaderVersion]: ctx.loaderVersion,
   };
 }
 
@@ -178,5 +182,6 @@ export function modpack_context_from_query(
     title: pick(query, MP.title),
     mcVersion: pick(query, "id"),
     loader,
+    loaderVersion: pick(query, MP.loaderVersion),
   };
 }

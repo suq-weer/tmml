@@ -12,7 +12,13 @@ use anyhow::{anyhow, Result};
 
 use crate::downloader::core::{self, PhaseProgress};
 
-pub use crate::downloader::core::{download_to_file, fetch_bytes, sha1_hex, sha1_hex_file};
+pub use crate::downloader::core::{sha1_hex, sha1_hex_file};
+pub use crate::downloader::sources::download_to_file;
+
+/// 保留加载器侧的无请求头接口，统一交给下载源路由与回退。
+pub async fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
+    crate::downloader::sources::fetch_bytes(url, &[]).await
+}
 
 /// 准备下载一个 Maven 制品到库目录；文件已就绪则直接返回。
 ///
@@ -63,7 +69,7 @@ pub(crate) async fn ensure_artifact(
 
     let mut last_error: Option<anyhow::Error> = None;
     for url in &urls {
-        match core::download_to_file(url, &dest, a.sha1.as_deref(), progress, cancel).await {
+        match download_to_file(url, &dest, a.sha1.as_deref(), progress, cancel).await {
             Ok(()) => return Ok(dest),
             Err(e) => {
                 // 取消时不再尝试后续镜像源

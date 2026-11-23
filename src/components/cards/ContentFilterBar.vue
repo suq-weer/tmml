@@ -11,10 +11,15 @@ import {
   type ContentSource,
   kind_uses_loader,
 } from "../../libs/content";
-import { fetch_mc_version_paged } from "../../libs/query_backend";
+import { fetch_mc_version_paged, useDownloadSourceCapabilities } from "../../libs/query_backend";
 import { useRefreshToken } from "../../libs/refresh";
 
 const props = defineProps<{ kind: ContentKind; modelValue: ContentFilters }>();
+const { capabilities } = useDownloadSourceCapabilities();
+function source_hint(source: ContentSource): string {
+  const capability = capabilities.value.find((item) => item.ecosystem === source);
+  return capability && !capability.available ? "（暂不可用）" : "";
+}
 const emit = defineEmits<{
   (e: "update:modelValue", value: ContentFilters): void;
 }>();
@@ -44,12 +49,16 @@ function patch(partial: Partial<ContentFilters>): void {
 
 function on_source_change(event: Event): void {
   patch({
-    source: String((event.target as HTMLInputElement).value ?? "") as ContentSource,
+    source: String(
+      (event.target as HTMLInputElement).value ?? "",
+    ) as ContentSource,
   });
 }
 
 function on_version_change(event: Event): void {
-  patch({ gameVersion: String((event.target as HTMLInputElement).value ?? "") });
+  patch({
+    gameVersion: String((event.target as HTMLInputElement).value ?? ""),
+  });
 }
 
 function on_loader_change(event: Event): void {
@@ -111,9 +120,8 @@ watch(
         v-for="item in CONTENT_SOURCES"
         :key="item.id"
         :value="item.id"
-        :disabled="!item.available"
       >
-        {{ item.label }}{{ item.available ? "" : "（即将支持）" }}
+        {{ item.label }}{{ source_hint(item.id) }}
       </mdui-menu-item>
     </mdui-select>
 

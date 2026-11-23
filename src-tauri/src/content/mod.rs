@@ -1,11 +1,11 @@
 //! 内容下载（模组 / 整合包 / 资源包 / 光影 / 地图）统一门面。
 //!
-//! 本轮查询源仅实现 Modrinth；[`ContentSource::CurseForge`] 分支保留为明确错误，
-//! 供后续接入官方 API 时补齐（前端据此把该源显示为「即将支持」的禁用占位）。
+//! 支持 Modrinth 与 CurseForge，按下载源配置动态查询来源可用性。
 //!
 //! 所有网络请求都在 Rust 侧完成：前端只经 `invoke` 调用，从而复用统一的超时、
 //! 重试、进度与取消机制，并避免 WebView 跨域问题。
 
+pub mod curseforge;
 pub mod install;
 pub mod modpack;
 pub mod modrinth;
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "lowercase")]
 pub enum ContentSource {
     Modrinth,
-    /// 官方 API 需 `x-api-key`（需申请审批），本轮未接入
+    /// 官方 API 需 `x-api-key`；镜像的鉴权由下载源路由统一处理。
     CurseForge,
 }
 
@@ -30,13 +30,11 @@ impl ContentSource {
         }
     }
 
-    /// 该来源当前的可用性说明；返回 `Some` 表示尚未接入
-    pub fn unavailable_reason(self) -> Option<&'static str> {
+    /// 按当前源配置和鉴权状态查询可用性。
+    pub async fn unavailable_reason(self) -> Option<String> {
         match self {
             ContentSource::Modrinth => None,
-            ContentSource::CurseForge => {
-                Some("CurseForge 官方 API 需要申请 x-api-key，当前版本尚未接入，敬请期待")
-            }
+            ContentSource::CurseForge => crate::downloader::sources::curseforge_unavailable_reason().await,
         }
     }
 }
@@ -155,6 +153,8 @@ pub struct ContentFile {
     pub filename: String,
     pub size: u64,
     pub sha1: Option<String>,
+    #[serde(default)]
+    pub sha512: Option<String>,
     /// 是否为该版本的主文件
     pub primary: bool,
 }
@@ -187,6 +187,8 @@ pub struct ContentVersion {
     pub date_published: String,
     pub downloads: u64,
     pub files: Vec<ContentFile>,
+    /// 无法自动下载时的明确说明（例如 CurseForge 禁止第三方分发）。
+    pub download_unavailable_reason: Option<String>,
     pub dependencies: Vec<ContentDependency>,
     /// 所属项目标题（批量/单条查询时可能缺失）
     pub project_title: Option<String>,
@@ -245,8 +247,8 @@ impl InstallFile {
 // | 内容源分发 |
 
 /// 校验来源是否可用（未接入的来源直接给出可读错误）
-fn ensure_available(source: ContentSource) -> Result<()> {
-    if let Some(reason) = source.unavailable_reason() {
+async fn ensure_available(source: ContentSource) -> Result<()> {
+    if let Some(reason) = source.unavailable_reason().await {
         bail!("{reason}");
     }
     Ok(())
@@ -264,13 +266,13 @@ pub async fn search(
     offset: Option<u32>,
     limit: Option<u32>,
 ) -> Result<ContentPage> {
-    ensure_available(source)?;
+    ensure_available(source).await?;
     match source {
         ContentSource::Modrinth => {
             modrinth::search(kind, &query.unwrap_or_default(), game_version, loader, sort, offset, limit)
                 .await
         }
-        ContentSource::CurseForge => unreachable!("已在 ensure_available 中拦截"),
+        ContentSource::CurseForge => curseforge::search(kind, &query.unwrap_or_default(), game_version, loader, sort, offset, limit).await,
     }
 }
 
@@ -282,21 +284,21 @@ pub async fn list_versions(
     game_version: Option<String>,
     loader: Option<String>,
 ) -> Result<Vec<ContentVersion>> {
-    ensure_available(source)?;
+    ensure_available(source).await?;
     match source {
         ContentSource::Modrinth => {
             modrinth::list_versions(kind, &project_id, game_version, loader).await
         }
-        ContentSource::CurseForge => unreachable!("已在 ensure_available 中拦截"),
+        ContentSource::CurseForge => curseforge::list_versions(kind, &project_id, game_version, loader).await,
     }
 }
 
 /// 读取单个版本的详情
 pub async fn get_version(source: ContentSource, version_id: String) -> Result<ContentVersion> {
-    ensure_available(source)?;
+    ensure_available(source).await?;
     match source {
         ContentSource::Modrinth => modrinth::get_version(&version_id).await,
-        ContentSource::CurseForge => unreachable!("已在 ensure_available 中拦截"),
+        ContentSource::CurseForge => curseforge::get_version(&version_id).await,
     }
 }
 
@@ -316,7 +318,7 @@ pub async fn resolve_dependencies(
     loader: Option<String>,
     include_optional: bool,
 ) -> Result<Vec<InstallFile>> {
-    ensure_available(source)?;
+    ensure_available(source).await?;
     match source {
         ContentSource::Modrinth => {
             modrinth::resolve_dependencies(
@@ -328,6 +330,6 @@ pub async fn resolve_dependencies(
             )
             .await
         }
-        ContentSource::CurseForge => unreachable!("已在 ensure_available 中拦截"),
+        ContentSource::CurseForge => curseforge::resolve_dependencies(kind, &version_id, game_version, loader, include_optional).await,
     }
 }

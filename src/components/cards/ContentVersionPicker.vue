@@ -53,10 +53,11 @@ async function load(): Promise<void> {
     });
     if (current !== token) return;
     versions.value = list;
-    // 默认选中第一条（接口按新→旧返回），减少一次点击
-    if (list.length > 0) {
-      selected_id.value = list[0]!.id;
-      emit("select", list[0]!);
+    // 默认选中第一条可下载版本；保留不可下载项以展示授权/手动下载原因。
+    const first = list.find((version) => version.files.length > 0 && !version.downloadUnavailableReason);
+    if (first) {
+      selected_id.value = first.id;
+      emit("select", first);
     }
   } catch (e) {
     if (current !== token) return;
@@ -67,6 +68,7 @@ async function load(): Promise<void> {
 }
 
 function choose(version: ContentVersion): void {
+  if (!version.files.length || version.downloadUnavailableReason) return;
   selected_id.value = version.id;
   emit("select", version);
 }
@@ -88,7 +90,7 @@ function dependency_label(type: string): string {
 }
 
 watch(
-  () => [props.projectId, props.gameVersion, props.loader, props.filter],
+  () => [props.source, props.kind, props.projectId, props.gameVersion, props.loader, props.filter],
   load,
 );
 
@@ -131,6 +133,7 @@ defineExpose({ reload: load });
         type="button"
         class="version-item"
         :class="{ active: version.id === selected_id }"
+        :disabled="!version.files.length || !!version.downloadUnavailableReason"
         @click="choose(version)"
       >
         <div class="line-main">
@@ -163,6 +166,10 @@ defineExpose({ reload: load });
           >
             {{ game }}
           </span>
+        </div>
+
+        <div v-if="version.downloadUnavailableReason || !version.files.length" class="unavailable-reason">
+          {{ version.downloadUnavailableReason || "该版本未提供自动下载文件，请前往来源网站手动下载。" }}
         </div>
 
         <div class="line-file">
@@ -222,6 +229,9 @@ defineExpose({ reload: load });
 .version-item:hover {
   background-color: rgb(var(--mdui-color-surface-container-highest));
 }
+
+.version-item:disabled { cursor: default; }
+.unavailable-reason { font-size: 0.8125rem; color: rgb(var(--mdui-color-error)); overflow-wrap: anywhere; }
 
 .version-item.active {
   background-color: color-mix(

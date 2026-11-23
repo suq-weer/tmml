@@ -2,7 +2,7 @@
 //!
 //! 公开 API 无需鉴权，但官方要求携带可识别调用方的 `User-Agent`（见
 //! <https://docs.modrinth.com/api/operations/searchprojects/>）。所有请求复用
-//! [`crate::downloader::core`] 的 HTTP 客户端与 JSON 解析，避免超时/重试策略漂移。
+//! [`crate::downloader::sources`] 的 HTTP 客户端与 JSON 解析，避免超时/重试策略漂移。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -13,7 +13,7 @@ use super::{
     ContentDependency, ContentFile, ContentHit, ContentKind, ContentPage, ContentSource,
     ContentVersion, InstallFile,
 };
-use crate::downloader::core;
+use crate::downloader::sources;
 
 const API: &str = "https://api.modrinth.com/v2";
 
@@ -44,7 +44,9 @@ fn encode(s: &str) -> String {
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
-    value.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn normalize_icon(url: Option<String>) -> Option<String> {
@@ -155,6 +157,7 @@ impl RawVersion {
         icon_url: Option<String>,
     ) -> ContentVersion {
         ContentVersion {
+            download_unavailable_reason: None,
             id: self.id,
             project_id: self.project_id,
             name: self.name,
@@ -172,6 +175,7 @@ impl RawVersion {
                     filename: f.filename,
                     size: f.size,
                     sha1: f.hashes.get("sha1").cloned(),
+                    sha512: f.hashes.get("sha512").cloned(),
                     primary: f.primary,
                 })
                 .collect(),
@@ -232,7 +236,7 @@ pub async fn search(
     }
 
     let url = format!("{}/search?{}", API, params.join("&"));
-    let resp: SearchResponse = core::fetch_json_with_headers(&url, &headers())
+    let resp: SearchResponse = sources::fetch_json(&url, &headers())
         .await
         .with_context(|| "搜索 Modrinth 项目失败")?;
 
@@ -240,7 +244,10 @@ pub async fn search(
         .hits
         .into_iter()
         .map(|h| ContentHit {
-            slug: h.slug.filter(|s| !s.is_empty()).unwrap_or_else(|| h.project_id.clone()),
+            slug: h
+                .slug
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| h.project_id.clone()),
             id: h.project_id,
             title: h.title,
             description: h.description,
@@ -275,7 +282,10 @@ pub async fn list_versions(
 ) -> Result<Vec<ContentVersion>> {
     let mut params: Vec<String> = Vec::new();
     if let Some(version) = non_empty(game_version) {
-        params.push(format!("game_versions={}", encode(&format!("[\"{version}\"]"))));
+        params.push(format!(
+            "game_versions={}",
+            encode(&format!("[\"{version}\"]"))
+        ));
     }
     if kind.uses_loader() {
         if let Some(loader) = non_empty(loader) {
@@ -290,7 +300,7 @@ pub async fn list_versions(
         format!("{}?{}", base, params.join("&"))
     };
 
-    let raw: Vec<RawVersion> = core::fetch_json_with_headers(&url, &headers())
+    let raw: Vec<RawVersion> = sources::fetch_json(&url, &headers())
         .await
         .with_context(|| format!("获取项目 {} 的版本列表失败", project_id))?;
     Ok(raw
@@ -302,7 +312,7 @@ pub async fn list_versions(
 /// 某项目的图标地址（`GET /project/{id}` 的 `icon_url`）；项目未设置图标时返回 None
 pub async fn project_icon_url(project_id: &str) -> Result<Option<String>> {
     let url = format!("{}/project/{}", API, encode(project_id));
-    let raw: RawProject = core::fetch_json_with_headers(&url, &headers())
+    let raw: RawProject = sources::fetch_json(&url, &headers())
         .await
         .with_context(|| format!("获取项目 {} 信息失败", project_id))?;
     Ok(normalize_icon(raw.icon_url))
@@ -311,7 +321,7 @@ pub async fn project_icon_url(project_id: &str) -> Result<Option<String>> {
 /// 读取单个版本详情
 pub async fn get_version(version_id: &str) -> Result<ContentVersion> {
     let url = format!("{}/version/{}", API, encode(version_id));
-    let raw: RawVersion = core::fetch_json_with_headers(&url, &headers())
+    let raw: RawVersion = sources::fetch_json(&url, &headers())
         .await
         .with_context(|| format!("获取版本 {} 详情失败", version_id))?;
     Ok(raw.into_content(ContentSource::Modrinth, None, None))

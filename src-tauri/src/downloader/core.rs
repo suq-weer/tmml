@@ -39,11 +39,40 @@ const BACKOFF_MAX_MS: u64 = 10_000;
 /// 全局共享的 HTTP 客户端（统一超时与连接池）
 pub static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
     Client::builder()
+        .user_agent(concat!(
+            env!("CARGO_PKG_NAME"),
+            "/",
+            env!("CARGO_PKG_VERSION")
+        ))
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(15))
         .build()
         .expect("构建 HTTP 客户端失败")
 });
+
+// Custom credentials must never be forwarded by reqwest to a redirect target.
+static AUTH_HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    Client::builder()
+        .user_agent(concat!(
+            env!("CARGO_PKG_NAME"),
+            "/",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("构建安全 HTTP 客户端失败")
+});
+fn client_for(headers: &[(&str, &str)]) -> &'static Client {
+    if headers.iter().any(|(name, _)| {
+        name.eq_ignore_ascii_case("x-api-key") || name.eq_ignore_ascii_case("authorization")
+    }) {
+        &AUTH_HTTP_CLIENT
+    } else {
+        &HTTP_CLIENT
+    }
+}
 
 // | 进度事件数据结构 |
 
@@ -234,11 +263,7 @@ pub fn part_path(dest: &Path) -> PathBuf {
 /// 指数退避时长：`300ms * 3^attempt`，并设上限，避免重试间隔无限增长
 pub(crate) fn backoff_delay(attempt: u32) -> Duration {
     let factor = 3u64.saturating_pow(attempt);
-    Duration::from_millis(
-        BACKOFF_BASE_MS
-            .saturating_mul(factor)
-            .min(BACKOFF_MAX_MS),
-    )
+    Duration::from_millis(BACKOFF_BASE_MS.saturating_mul(factor).min(BACKOFF_MAX_MS))
 }
 
 // | 哈希与轻量请求 |
@@ -290,7 +315,7 @@ async fn fetch_bytes_once(
     url: &str,
     headers: &[(&str, &str)],
 ) -> std::result::Result<Vec<u8>, FetchAttemptError> {
-    let mut request = HTTP_CLIENT.get(url);
+    let mut request = client_for(headers).get(url);
     for (key, value) in headers {
         request = request.header(*key, *value);
     }
@@ -311,7 +336,14 @@ async fn fetch_bytes_once(
     if !status.is_success() {
         // 失败响应体通常带原因（Modrinth 返回 {"error":..,"description":..}），
         // 一并带上，避免只看到干巴巴的状态码而无从判断
-        let body = response.text().await.unwrap_or_default();
+        let body = if headers.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case("x-api-key") || name.eq_ignore_ascii_case("authorization")
+        }) {
+            // Authenticated upstream errors may echo request credentials.
+            String::new()
+        } else {
+            response.text().await.unwrap_or_default()
+        };
         let snippet: String = body.chars().take(ERROR_BODY_SNIPPET_LIMIT).collect();
         let message = if snippet.trim().is_empty() {
             format!("HTTP {} {}", status, url)
@@ -451,6 +483,7 @@ pub async fn download_to_file_with_headers(
     let mut last_error: Option<anyhow::Error> = None;
     for attempt in 0..MAX_ATTEMPTS {
         if is_cancelled(cancel) {
+            let _ = tokio::fs::remove_file(part_path(dest)).await;
             bail!("下载已取消");
         }
         match download_once(url, dest, expected_sha1, headers, progress, cancel).await {
@@ -506,9 +539,12 @@ async fn download_once(
         tokio::fs::create_dir_all(parent).await?;
     }
     let tmp = part_path(dest);
-    let existing = tokio::fs::metadata(&tmp).await.map(|m| m.len()).unwrap_or(0);
+    let existing = tokio::fs::metadata(&tmp)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
 
-    let mut request = HTTP_CLIENT.get(url);
+    let mut request = client_for(headers).get(url);
     for (key, value) in headers {
         request = request.header(*key, *value);
     }
@@ -530,7 +566,10 @@ async fn download_once(
     let mut file = if resume {
         // 续传：先补齐已落盘部分的哈希，再追加写入
         hash_existing(&tmp, &mut hasher).await?;
-        tokio::fs::OpenOptions::new().append(true).open(&tmp).await?
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&tmp)
+            .await?
     } else {
         tokio::fs::File::create(&tmp).await?
     };
@@ -571,6 +610,10 @@ async fn download_once(
         }
     }
 
+    if is_cancelled(cancel) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        bail!("下载已取消");
+    }
     tokio::fs::rename(&tmp, dest).await?;
 
     if let Some(p) = progress {
@@ -583,6 +626,26 @@ async fn download_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn authenticated_requests_do_not_follow_redirects_or_echo_keys() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 8192];
+            let _ = stream.read(&mut buffer).await.unwrap();
+            stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/leak\r\nContent-Length: 10\r\nConnection: close\r\n\r\nsecret-key").await.unwrap();
+        });
+        let error = fetch_bytes_with_headers(&url, &[("x-api-key", "secret-key")])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("302"));
+        assert!(!error.contains("secret-key"));
+        server.await.unwrap();
+    }
 
     #[test]
     fn sha1_known_vector() {

@@ -5,7 +5,7 @@ use crate::{
     },
     downloader::{
         deserializer::{self, LatestVersion, SingleVersion, VersionManifest, FOOL_VERSIONS},
-        net::fetch_and_parse_json,
+        sources::fetch_json,
         urls::VERSION_MANIFEST,
     },
 };
@@ -85,7 +85,7 @@ pub struct VersionPage {
 /// 对外暴露供「下载页刷新」强制重新获取；失败时不会改动既有缓存，
 /// 因此调用方可以继续使用上次成功拉取的清单。
 pub async fn refresh_manifest() -> anyhow::Result<deserializer::VersionManifest> {
-    let data = fetch_and_parse_json::<deserializer::VersionManifest>(VERSION_MANIFEST)
+    let data = fetch_json::<deserializer::VersionManifest>(VERSION_MANIFEST, &[])
         .await
         .map_err(|e| anyhow!("获取 version_manifest 失败: {}", e))?;
     {
