@@ -3,12 +3,11 @@ import "@mdui/icons/task-alt.js";
 import "@mdui/icons/download.js";
 import { computed, onMounted, ref } from "vue";
 import { useRoute } from "vue-router";
-import StepActions from "../install/StepActions.vue";
+import StepActions from "../../components/wizard/WizardActions.vue";
 import {
   ADDON_INSTANCE_KEY,
-  ADDON_STEPS,
   addon_context_from_query,
-  get_addon_plan,
+  ADDON_VERSION_KEY,
   plan_selected_files,
   plan_total_size,
 } from "../../libs/addon_wizard";
@@ -17,11 +16,13 @@ import {
   content_install_dir,
   content_kind_meta,
   format_size,
-  install_content,
   list_instances_detailed,
 } from "../../libs/content";
-import { register_retry, useToastStore } from "../../libs/toast";
+import { useToastStore } from "../../libs/toast";
 
+import { submitContentInstall } from "../../libs/tasks/submit";
+import { useWizardSession } from "../../libs/wizard/session";
+const session = useWizardSession();
 const route = useRoute();
 const { pushToast } = useToastStore();
 
@@ -40,7 +41,11 @@ const instance_id = computed(() => {
 const instance = ref<InstanceSummary | null>(null);
 const submitting = ref(false);
 
-const plan = computed(() => get_addon_plan());
+const plan = computed(() => {
+  const key = `${context.value?.source}:${context.value?.projectId}:${instance_id.value}`;
+  const value = session.addonPlan;
+  return session.planTarget === key && value?.version.id === route.query[ADDON_VERSION_KEY] ? value : null;
+});
 const files = computed(() =>
   plan.value ? plan_selected_files(plan.value) : [],
 );
@@ -49,8 +54,10 @@ const install_dir = computed(() =>
   context.value ? content_install_dir(context.value.kind) : null,
 );
 
+
+
 const ready = computed(
-  () => !!context.value && !!plan.value && files.value.length > 0 && !!instance_id.value,
+  () => !!context.value && !!plan.value && session.planReady && !!instance.value && files.value.length > 0 && !!instance_id.value,
 );
 
 async function load_instance(): Promise<void> {
@@ -63,32 +70,12 @@ async function load_instance(): Promise<void> {
   }
 }
 
-/** 每次尝试都换一个 install_id：旧通知条目保留自己的历史，新任务独立计进度与取消 */
-function new_install_id(): string {
-  return `addon-${instance_id.value}-${Date.now().toString(36)}`;
-}
-
-/**
- * 发起（或重试）安装任务。
- *
- * 每次尝试都登记一次重试动作：任务以 error 结束时通知卡片上会出现「重试」按钮，
- * 点击即以同一份文件清单重新发起（已存在且校验通过的文件会被跳过，等同于续传）。
- * 重试会生成新的 install_id，因此不会与被取消/失败的旧任务互相干扰。
- */
 async function submit_install(): Promise<void> {
   const ctx = context.value;
-  if (!ctx) return;
-  const request = {
-    instanceId: instance_id.value,
-    kind: ctx.kind,
-    files: files.value,
-    installId: new_install_id(),
-  };
-  register_retry(
-    (payload) => payload.installId === request.installId,
-    () => submit_install(),
-  );
-  await install_content(request);
+  if (!ctx) throw new Error("安装内容缺失");
+  session.taskId = await submitContentInstall({
+    instanceId: instance_id.value, kind: ctx.kind, files: files.value,
+  });
 }
 
 /** 提交安装任务；返回 true 放行到「任务已提交」页 */
@@ -210,7 +197,6 @@ onMounted(load_instance);
     </template>
 
     <StepActions
-      :steps="ADDON_STEPS"
       :allow-next="ready"
       :next-pending="submitting"
       :before-next="start"

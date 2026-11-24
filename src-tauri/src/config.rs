@@ -314,8 +314,61 @@ fn load_from_disk() -> Result<MainConfig> {
 
 fn save_to_disk(config: &MainConfig) -> Result<()> {
     let path = config_file()?;
-    let data = serde_json::to_string_pretty(config)?;
-    std::fs::write(&path, data)?;
+    atomic_save(&path, config)
+}
+
+/// 同目录临时文件写完并同步后替换；任何替换前的失败都保留原文件。
+fn atomic_save(path: &std::path::Path, config: &MainConfig) -> Result<()> {
+    use std::io::Write;
+    let temporary = path.with_file_name(format!(".config-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        let data = serde_json::to_vec_pretty(config)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0x1 | 0x8) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn persist_update(
+    config: &mut MainConfig,
+    f: impl FnOnce(&mut MainConfig),
+    save: impl FnOnce(&MainConfig) -> Result<()>,
+) -> Result<()> {
+    let mut candidate = config.clone();
+    f(&mut candidate);
+    save(&candidate)?;
+    *config = candidate;
     Ok(())
 }
 
@@ -343,8 +396,7 @@ impl MainConfig {
             }
             guard.loaded = true;
         }
-        f(&mut guard.config);
-        save_to_disk(&guard.config)?;
+        persist_update(&mut guard.config, f, save_to_disk)?;
         Ok(guard.config.clone())
     }
 
@@ -467,6 +519,34 @@ async fn apply_external_text(text: &str) -> Option<MainConfig> {
 #[cfg(test)]
 mod source_tests {
     use super::*;
+    #[test]
+    fn failed_persistence_does_not_publish_candidate() {
+        let mut config = MainConfig::default();
+        let original = config.accent_color;
+        assert!(persist_update(
+            &mut config,
+            |c| c.accent_color = 123,
+            |_| anyhow::bail!("write failed")
+        )
+        .is_err());
+        assert_eq!(config.accent_color, original);
+    }
+
+    #[test]
+    fn atomic_save_replaces_and_cleans_failed_temporary() {
+        let dir = std::env::temp_dir().join(format!("tmml-config-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "old").unwrap();
+        atomic_save(&path, &MainConfig::default()).unwrap();
+        assert!(parse_config(&std::fs::read_to_string(&path).unwrap()).is_ok());
+        let blocked = dir.join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(atomic_save(&blocked, &MainConfig::default()).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn migrates_only_when_new_field_is_absent() {
         let legacy =

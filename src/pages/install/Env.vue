@@ -2,11 +2,11 @@
 import "@mdui/icons/check.js";
 import "@mdui/icons/backpack.js";
 import "@mdui/icons/lock.js";
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import MCVerListOnce from "../../components/mc_versions/MCVerListOnce.vue";
 import LoaderListCard from "../../components/cards/LoaderListCard.vue";
-import StepActions from "./StepActions.vue";
+import StepActions from "../../components/wizard/WizardActions.vue";
 import { single_version_from_query } from "../../libs/install_wizard";
 import { modpack_context_from_query } from "../../libs/addon_wizard";
 import {
@@ -16,10 +16,13 @@ import {
   type LoaderMeta,
   type LoaderVersion,
 } from "../../libs/loader";
-import { get_loader_choice, set_loader_choice } from "../../libs/loader_choice";
+import { useWizardSession } from "../../libs/wizard/session";
 import { neo_forge_supported } from "../../libs/mc_version";
 import { useToastStore } from "../../libs/toast";
 
+const session = useWizardSession();
+const get_loader_choice = (_mc: string) => session.loaderChoice;
+const set_loader_choice = (_mc: string, choice: import("../../libs/loader_choice").LoaderChoice | null) => { session.loaderChoice = choice; };
 const route = useRoute();
 const router = useRouter();
 const { pushToast } = useToastStore();
@@ -111,6 +114,8 @@ async function loadLoaderVersions(): Promise<void> {
     return;
   }
   if (!mc || !kind) {
+    ++loadSerial.value;
+    withFabricApi.value = false;
     loaderVersions.value = [];
     pickVersion.value = "";
     loadingVersions.value = false;
@@ -166,6 +171,7 @@ watch(
 onMounted(() => {
   loadLoaderVersions();
 });
+onUnmounted(() => { ++loadSerial.value; });
 
 // | 交互 |
 
@@ -191,6 +197,8 @@ function toggleLoader(id: LoaderId): void {
     });
     return;
   }
+  session.loaderChoice = null;
+  session.completedSteps = [];
   const query = { ...route.query };
   if (loader.value?.id === id || selectedKind.value === id) {
     delete query[LOADER_KEY];

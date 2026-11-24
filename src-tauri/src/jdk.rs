@@ -14,7 +14,8 @@ pub mod platform;
 pub mod providers;
 
 pub use install::{
-    cancel_download, delete_managed_jdk, download_and_install, JDK_FINISHED_EVENT, JDK_PROGRESS_EVENT,
+    cancel_download, delete_managed_jdk, download_and_install, JDK_FINISHED_EVENT,
+    JDK_PROGRESS_EVENT,
 };
 pub use platform::{current_arch, current_os, JdkArch, JdkOs};
 pub use providers::resolve_package;

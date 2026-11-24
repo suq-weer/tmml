@@ -2,7 +2,11 @@
 import "@mdui/icons/arrow-back.js";
 import Stepper from "./Stepper.vue";
 import RouteTransitionView from "./RouteTransitionView.vue";
+import { useWizardSession, useWizardSummary } from "../libs/wizard/session";
 import { leaveCurrentSection } from "../libs/navigation";
+
+const session = useWizardSession();
+const summary = useWizardSummary();
 
 /**
  * 向导外壳：返回按钮 + 标题 + 步骤条 + 子路由视图。
@@ -29,7 +33,7 @@ function goBack(): void {
   <div class="page">
     <header class="page-head">
       <div class="head-row">
-        <mdui-button-icon class="arrow-back-button" @click="goBack">
+        <mdui-button-icon class="arrow-back-button" :disabled="session.busy" @click="goBack">
           <mdui-icon-arrow-back></mdui-icon-arrow-back>
         </mdui-button-icon>
         <h2>{{ title }}</h2>
@@ -38,8 +42,15 @@ function goBack(): void {
     </header>
     <div class="shell-body">
       <Stepper class="content stepper" :steps="steps" :step="step" />
-      <div class="guide-view">
-        <RouteTransitionView />
+      <div class="workspace">
+        <div class="guide-view"><RouteTransitionView /></div>
+        <aside class="install-summary" aria-label="安装摘要">
+          <h3>本次安装</h3>
+          <dl><template v-for="row in summary" :key="row.label">
+            <dt>{{ row.label }}</dt><dd>{{ row.value }}</dd>
+          </template></dl>
+          <p>离开向导不会中断已提交的任务。</p>
+        </aside>
       </div>
     </div>
   </div>
@@ -92,7 +103,20 @@ function goBack(): void {
   border-radius: var(--mdui-shape-corner-medium);
 }
 
-.guide-view {
-  margin: 0 1rem;
+.workspace { display: grid; grid-template-columns: minmax(0, 1fr) 240px; gap: 1.5rem; align-items: start; }
+.guide-view { min-width: 0; }
+.install-summary { position: sticky; top: 6rem; padding: 1.25rem; border-left: 1px solid rgb(var(--mdui-color-outline-variant)); }
+.install-summary h3 { margin: 0 0 1rem; font-size: 1rem; }
+.install-summary dl { margin: 0; }
+.install-summary dt { font-size: .8rem; color: rgb(var(--mdui-color-on-surface-variant)); margin-top: 1rem; }
+.install-summary dd { margin: .25rem 0 0; overflow-wrap: anywhere; }
+.install-summary p { margin-top: 1.5rem; font-size: .8rem; color: rgb(var(--mdui-color-on-surface-variant)); }
+@media (max-width: 850px) {
+  .workspace { display: flex; flex-direction: column; }
+  .guide-view { width: 100%; }
+  .install-summary { order: -1; position: static; width: 100%; box-sizing: border-box; border-left: 0; border-bottom: 1px solid rgb(var(--mdui-color-outline-variant)); }
+  .install-summary dl { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: baseline; }
+  .install-summary dt { margin: 0; }
+  .install-summary p { display: none; }
 }
 </style>

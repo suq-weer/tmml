@@ -34,7 +34,9 @@ impl ContentSource {
     pub async fn unavailable_reason(self) -> Option<String> {
         match self {
             ContentSource::Modrinth => None,
-            ContentSource::CurseForge => crate::downloader::sources::curseforge_unavailable_reason().await,
+            ContentSource::CurseForge => {
+                crate::downloader::sources::curseforge_unavailable_reason().await
+            }
         }
     }
 }
@@ -224,7 +226,11 @@ pub struct InstallFile {
 }
 
 impl InstallFile {
-    pub fn from_version(version: &ContentVersion, kind: ContentKind, required: bool) -> Option<Self> {
+    pub fn from_version(
+        version: &ContentVersion,
+        kind: ContentKind,
+        required: bool,
+    ) -> Option<Self> {
         let file = version.primary_file()?;
         Some(Self {
             project_id: Some(version.project_id.clone()),
@@ -269,10 +275,29 @@ pub async fn search(
     ensure_available(source).await?;
     match source {
         ContentSource::Modrinth => {
-            modrinth::search(kind, &query.unwrap_or_default(), game_version, loader, sort, offset, limit)
-                .await
+            modrinth::search(
+                kind,
+                &query.unwrap_or_default(),
+                game_version,
+                loader,
+                sort,
+                offset,
+                limit,
+            )
+            .await
         }
-        ContentSource::CurseForge => curseforge::search(kind, &query.unwrap_or_default(), game_version, loader, sort, offset, limit).await,
+        ContentSource::CurseForge => {
+            curseforge::search(
+                kind,
+                &query.unwrap_or_default(),
+                game_version,
+                loader,
+                sort,
+                offset,
+                limit,
+            )
+            .await
+        }
     }
 }
 
@@ -289,7 +314,9 @@ pub async fn list_versions(
         ContentSource::Modrinth => {
             modrinth::list_versions(kind, &project_id, game_version, loader).await
         }
-        ContentSource::CurseForge => curseforge::list_versions(kind, &project_id, game_version, loader).await,
+        ContentSource::CurseForge => {
+            curseforge::list_versions(kind, &project_id, game_version, loader).await
+        }
     }
 }
 
@@ -330,6 +357,15 @@ pub async fn resolve_dependencies(
             )
             .await
         }
-        ContentSource::CurseForge => curseforge::resolve_dependencies(kind, &version_id, game_version, loader, include_optional).await,
+        ContentSource::CurseForge => {
+            curseforge::resolve_dependencies(
+                kind,
+                &version_id,
+                game_version,
+                loader,
+                include_optional,
+            )
+            .await
+        }
     }
 }

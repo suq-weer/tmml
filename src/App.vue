@@ -38,7 +38,7 @@ const router = useRouter();
 const { notifications, pushToast } = useToastStore();
 const { current, lastLaunched, profiles, refresh } = useProfileStore();
 
-const unread_count = computed(() => notifications.value.length);
+const unread_count = computed(() => notifications.value.filter(item => !item.read).length);
 const has_profiles = computed(() => profiles.value.length > 0);
 
 const transitionName = useRouteTransitionName();

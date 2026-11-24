@@ -6,6 +6,8 @@
  * 这里只是对 `@tauri-apps/api/window` 的薄封装，所需权限在
  * `src-tauri/capabilities/default.json` 中声明。
  */
+import { useGlobalConfigStore } from "./global_config";
+import { useToastStore } from "./toast";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { onMounted, onUnmounted, ref, type Ref } from "vue";
 
@@ -20,7 +22,11 @@ export function toggle_maximize_window(): Promise<void> {
 }
 
 /** 关闭窗口（走正常的退出流程，`lib.rs` 的退出钩子会一并结束游戏进程） */
-export function close_window(): Promise<void> {
+export async function close_window(): Promise<void> {
+  if (!(await useGlobalConfigStore().flush())) {
+    useToastStore().pushToast({ level: "error", title: "尚未关闭窗口", message: "配置未保存，请修正无效输入或重试保存后再关闭。" });
+    return;
+  }
   return getCurrentWindow().close();
 }
 
@@ -42,9 +48,27 @@ export function use_window_maximized(): Ref<boolean> {
   const maximized = ref(false);
   /** `onResized` 返回的取消监听函数 */
   let unlisten: (() => void) | null = null;
+  let unlisten_close: (() => void) | null = null;
 
   onMounted(async () => {
     const window = getCurrentWindow();
+    // Also cover Alt+F4 and window-manager close, not only our titlebar button.
+    let allowing_close = false;
+    unlisten_close = await window.onCloseRequested(async (event) => {
+      if (allowing_close) return;
+      event.preventDefault();
+      try {
+        if (!(await useGlobalConfigStore().flush())) {
+          useToastStore().pushToast({ level: "error", title: "尚未关闭窗口", message: "配置未保存，请修正输入或重试保存。" });
+          return;
+        }
+        allowing_close = true;
+        await window.close();
+      } catch (error) {
+        allowing_close = false;
+        console.error("关闭窗口失败:", error);
+      }
+    });
     try {
       maximized.value = await window.isMaximized();
     } catch (e) {
@@ -64,6 +88,8 @@ export function use_window_maximized(): Ref<boolean> {
 
   onUnmounted(() => {
     unlisten?.();
+    unlisten_close?.();
+    unlisten_close = null;
     unlisten = null;
   });
 

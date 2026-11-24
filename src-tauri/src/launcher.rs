@@ -621,10 +621,8 @@ fn spawn_and_run(app: &AppHandle, b: &SessionBundle, command: LaunchCommand) {
             } else if status.success() {
                 (Some(0), "Minecraft 已正常退出".to_string())
             } else if incompatible {
-                let requirement = java::required_java(
-                    &b.content.id,
-                    Some(b.content.java_version.major_version),
-                );
+                let requirement =
+                    java::required_java(&b.content.id, Some(b.content.java_version.major_version));
                 (
                     Some(status.exit_code() as i32),
                     format!(

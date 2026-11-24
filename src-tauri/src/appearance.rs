@@ -165,7 +165,10 @@ pub async fn delete_background_image(name: String) -> Result<(), String> {
 /// 特效失败（系统不支持 / 合成器不支持）只记录日志并静默降级为透明窗口，
 /// 不影响正常使用。
 #[tauri::command]
-pub fn apply_window_appearance(window: WebviewWindow, scheme: AppearanceScheme) -> Result<(), String> {
+pub fn apply_window_appearance(
+    window: WebviewWindow,
+    scheme: AppearanceScheme,
+) -> Result<(), String> {
     let effects = match scheme {
         AppearanceScheme::Transparent => Some(transparent_effects().build()),
         AppearanceScheme::None | AppearanceScheme::Custom => None,

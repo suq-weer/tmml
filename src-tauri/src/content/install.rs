@@ -20,7 +20,7 @@ use crate::downloader::core::{
 };
 use crate::downloader::sources;
 use crate::instance;
-use crate::{ToastPayload, DOWNLOAD_CANCELS, TOAST_EVENT};
+use crate::{tasks::Registration, ToastPayload, TOAST_EVENT};
 
 /// 清洗远端文件名：只接受纯文件名，拒绝路径分隔符、`..` 与绝对路径。
 pub fn sanitize_file_name(raw: &str) -> Result<String> {
@@ -147,19 +147,20 @@ async fn install_one(
     .with_context(|| format!("下载 {} 失败", file.filename))
 }
 
-/// 附加项安装完整链路：发送开始/结束提示、注册取消标志、执行落盘。
+/// 附加项安装完整链路：持有已注册任务，发送开始/结束提示并执行落盘。
 ///
 /// `install_id` 由前端生成并作为本次安装的唯一标识，与原版下载共用同一套
 /// 进度事件与取消机制（`cancel_minecraft_download`）。
-pub async fn install_content(
+pub(crate) async fn install_content(
     app: tauri::AppHandle,
     instance_id: String,
     kind: ContentKind,
     files: Vec<InstallFile>,
     install_id: String,
+    info: instance::InstanceInfo,
+    registration: Registration,
 ) -> Result<()> {
-    let info =
-        instance::get(&instance_id)?.ok_or_else(|| anyhow!("实例 {} 不存在", instance_id))?;
+    let cancel = registration.cancel.clone();
     let version_id = info.version_id.clone();
     let count = files.len();
 
@@ -180,12 +181,6 @@ pub async fn install_content(
         ),
     );
 
-    let cancel = Arc::new(AtomicBool::new(false));
-    DOWNLOAD_CANCELS
-        .lock()
-        .await
-        .insert(install_id.clone(), cancel.clone());
-
     let result = install_files(
         &app,
         &instance_id,
@@ -196,17 +191,6 @@ pub async fn install_content(
     )
     .await;
     let cancelled = cancel.load(Ordering::Relaxed);
-
-    // 仅当表中仍挂着本次的取消标志时才移除，避免并发安装误删他人的标志
-    {
-        let mut map = DOWNLOAD_CANCELS.lock().await;
-        if map
-            .get(&install_id)
-            .is_some_and(|flag| Arc::ptr_eq(flag, &cancel))
-        {
-            map.remove(&install_id);
-        }
-    }
 
     let (success, error, payload) = if cancelled {
         (
@@ -265,6 +249,7 @@ pub async fn install_content(
         },
     );
 
+    drop(registration);
     match error {
         Some(e) => Err(anyhow!(e)),
         None => Ok(()),

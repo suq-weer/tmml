@@ -366,8 +366,8 @@ export function install_content(params: {
   kind: ContentKind;
   files: InstallFile[];
   installId: string;
-}): Promise<void> {
-  return invoke<void>("install_content", {
+}): Promise<string> {
+  return invoke<string>("install_content", {
     instanceId: params.instanceId,
     kind: params.kind,
     files: params.files,

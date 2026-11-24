@@ -47,13 +47,15 @@ export function create_instance(
     config?: InstanceConfig,
     loader?: LoaderRequest | null,
     modpack?: ModpackRequest | null,
+    installId?: string,
 ) {
-    return invoke<void>('download_minecraft_version', {
+    return invoke<string>('download_minecraft_version', {
         versionId,
         instanceName: instanceName,
         instanceConfig: config ?? null,
         loader: loader ?? null,
         modpack: modpack ?? null,
+        installId: installId ?? null,
     });
 }
 

@@ -62,6 +62,7 @@ function phase_visible(p: DownloadPhase): boolean {
         if (LOADER_PHASES.has(p)) return loader_phase_visible(p);
         return true;
     }
+    if (CONTENT_PHASES.has(p) || MODPACK_PHASES.has(p)) return false;
     if (!LOADER_PHASES.has(p)) return true; // 原版阶段恒展示
     return loader_phase_visible(p);
 }
@@ -82,12 +83,13 @@ function basename(path: string): string {
 <template>
     <div class="detail">
         <div v-for="p in visible_phases" :key="p" class="phase-row">
+            <span v-if="state.finished && !state.phases[p].finished" class="phase-label">—</span>
             <mdui-circular-progress
-                v-if="state.phases[p].totalFiles > 0"
+                v-else-if="state.phases[p].totalFiles > 0"
                 class="phase-spinner"
                 :value="phase_percent(state.phases[p])"
             ></mdui-circular-progress>
-            <mdui-circular-progress v-else class="phase-spinner"></mdui-circular-progress>
+            <mdui-circular-progress v-else-if="!state.finished" class="phase-spinner"></mdui-circular-progress>
             <span class="phase-label">{{ PHASE_LABELS[p] }}</span>
             <span v-if="state.phases[p].totalFiles > 0" class="phase-pct">
                 {{ Math.round(phase_percent(state.phases[p]) * 100) }}%
@@ -181,7 +183,7 @@ function basename(path: string): string {
 
 .detail-message {
     margin: 4px 0 0 0;
-    color: rgb(var(--mdui-color-error));
+    color: rgb(var(--mdui-color-on-surface-variant));
     word-break: break-all;
 }
 </style>

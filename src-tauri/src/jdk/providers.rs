@@ -84,12 +84,7 @@ fn version_key(raw: &str) -> Vec<u64> {
 }
 
 /// 组装最终结果（归档类型由平台决定）
-fn build(
-    url: String,
-    version_label: String,
-    os: JdkOs,
-    sha1: Option<String>,
-) -> JdkPackage {
+fn build(url: String, version_label: String, os: JdkOs, sha1: Option<String>) -> JdkPackage {
     JdkPackage {
         file_name: file_name_of(&url),
         url,
@@ -335,7 +330,11 @@ async fn fetch_latest_release(repo: &str) -> Result<GitHubRelease> {
         Ok(release) => Ok(release),
         Err(e) => {
             // 仓库可能没有 "latest"（例如最新一条是预发布），退回列出最近若干条
-            tracing::warn!("获取 {} 的 latest release 失败（{}），改为列出 releases", repo, e);
+            tracing::warn!(
+                "获取 {} 的 latest release 失败（{}），改为列出 releases",
+                repo,
+                e
+            );
             let list_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
             let list: Vec<GitHubRelease> = github_get_json(&list_url).await?;
             list.into_iter()
@@ -371,11 +370,7 @@ async fn resolve_github(repo: &str, os: JdkOs, arch: JdkArch) -> Result<JdkPacka
 
 /// 资产挑选：先按归档扩展名与附属文件过滤，再打分（架构/平台/IP 类型），
 /// 得分最高者胜出；若只有一个候选则直接采用（部分仓库的文件名不含平台 token）。
-fn pick_github_asset(
-    release: &GitHubRelease,
-    os: JdkOs,
-    arch: JdkArch,
-) -> Option<GitHubAsset> {
+fn pick_github_asset(release: &GitHubRelease, os: JdkOs, arch: JdkArch) -> Option<GitHubAsset> {
     let suffix = os.archive_suffix();
     let mut scored: Vec<(&GitHubAsset, i32)> = Vec::new();
     for asset in &release.assets {
@@ -413,9 +408,10 @@ fn pick_github_asset(
     if scored.len() == 1 {
         return Some(scored[0].0.clone());
     }
-    let best = scored
-        .iter()
-        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.name.len().cmp(&a.0.name.len())))?;
+    let best = scored.iter().max_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| b.0.name.len().cmp(&a.0.name.len()))
+    })?;
     if best.1 <= 0 {
         return None;
     }
@@ -464,7 +460,10 @@ mod tests {
             "ibm-semeru-open-jdk_x64_windows_21.0.12.10.zip.sha256.txt",
         ]);
         let picked = pick_github_asset(&r, JdkOs::Windows, JdkArch::X64).unwrap();
-        assert_eq!(picked.name, "ibm-semeru-open-jdk_x64_windows_21.0.12.10.zip");
+        assert_eq!(
+            picked.name,
+            "ibm-semeru-open-jdk_x64_windows_21.0.12.10.zip"
+        );
     }
 
     #[test]

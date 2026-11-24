@@ -46,7 +46,10 @@ pub fn current_os() -> Result<JdkOs> {
     match std::env::consts::OS {
         "windows" => Ok(JdkOs::Windows),
         "linux" => Ok(JdkOs::Linux),
-        other => bail!("当前平台（{}）暂不支持下载 JDK，仅支持 Windows 与 Linux", other),
+        other => bail!(
+            "当前平台（{}）暂不支持下载 JDK，仅支持 Windows 与 Linux",
+            other
+        ),
     }
 }
 

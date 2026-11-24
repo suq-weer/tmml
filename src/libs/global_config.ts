@@ -1,4 +1,4 @@
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { setColorScheme } from "mdui";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -7,6 +7,7 @@ import {
   type FormValues,
   type NumberFieldSpec,
   flatten_fields,
+  validate_field,
 } from "./form_schema";
 import {
   type AppearanceScheme,
@@ -36,6 +37,14 @@ export { MAX_BACKGROUND_BLUR };
 const DEFAULT_ACCENT = 0x4a92cb;
 
 const DEFAULT_ACCENT_HEX = "#4a92cb";
+
+export function validate_source_url(raw: string): string | null {
+  try {
+    const url = new URL(raw.trim());
+    if (!["http:", "https:"].includes(url.protocol) || !url.hostname || url.username || url.password || url.search || url.hash) throw new Error();
+    return null;
+  } catch { return "请填写有效的 HTTP / HTTPS 基址，不可包含凭据、查询参数或片段"; }
+}
 
 const HEX_RE = /^#[0-9a-fA-F]{6}$/;
 
@@ -103,7 +112,7 @@ export const DOWNLOAD_SCHEMA = {
       fields: [{
         kind: "number", key: "downloadConcurrency", label: "下载并发数",
         desc: "同时进行的下载任务数，建议 8~32", integer: true,
-        min: 1, default: 16, suffix: "个",
+        min: 1, required: true, default: 16, suffix: "个",
       }],
     },
     ...DOWNLOAD_ECOSYSTEMS.map(({ id, label, mirror }) => ({
@@ -124,11 +133,12 @@ export const DOWNLOAD_SCHEMA = {
           kind: "text", key: `${id}CustomBaseUrl`, label: "自定义基址",
           desc: "填写与所选生态兼容的服务基址（HTTP / HTTPS）",
           placeholder: "https://mirror.example.com", default: "", full: true,
+          required: true, validate: validate_source_url,
         },
         {
           kind: "boolean", key: `${id}FallbackToOfficial`, label: "失败时回退官方",
           desc: id === "curseforge"
-            ? "官方 API 需在启动 TMML 前设置 TMML_CURSEFORGE_API_KEY 环境变量；密钥不在界面保存。"
+            ? "官方 API 密钥已内置，可用 TMML_CURSEFORGE_API_KEY 环境变量覆盖；密钥不在界面保存。"
             : "镜像不可用或资源未缓存时，尝试官方来源。",
           default: true,
         },
@@ -181,6 +191,7 @@ export const DISPLAY_SCHEMA = {
           kind: "number",
           key: "defaultWidth",
           label: "默认窗口宽度",
+          required: true,
           desc: "新建实例时的默认分辨率宽",
           integer: true,
           min: 1,
@@ -191,6 +202,7 @@ export const DISPLAY_SCHEMA = {
           kind: "number",
           key: "defaultHeight",
           label: "默认窗口高度",
+          required: true,
           desc: "新建实例时的默认分辨率高",
           integer: true,
           min: 1,
@@ -358,7 +370,7 @@ export type GlobalConfigValues = FormValues<typeof APPEARANCE_SCHEMA> &
     bodyBlur: number;
   };
 
-export type GlobalConfigStatus = "idle" | "saving" | "saved" | "error";
+export type GlobalConfigStatus = "idle" | "loading" | "saving" | "saved" | "invalid" | "error";
 
 /**
  * `defaultJavaPath` 由「Java 管理」列表选择写入，没有对应表单控件，
@@ -397,10 +409,15 @@ const revision = ref(0);
 let snapshot: GlobalConfigValues | null = null;
 let load_promise: Promise<void> | null = null;
 let save_timer: number | null = null;
+let save_promise: Promise<boolean> | null = null;
+const generations: Record<string, number> = {};
+let remote_version = 0;
+let pending_remote: MainConfig | null = null;
+let edit_sequence = 0;
 /** 存在尚未写入磁盘的本地编辑 */
 let dirty = false;
 /** 本地保存期间到达的远端变更：待保存完成后再以磁盘为准刷新 */
-let remote_pending = false;
+
 /** 是否已注册远端配置变更监听（应用级只需一次） */
 let accent_bootstrapped = false;
 
@@ -492,15 +509,28 @@ function build_patch(
   for (const field of ALL_FIELDS) {
     if (source_keys.includes(field.key)) continue;
     if (same_value(cur[field.key], old[field.key])) continue;
+    if (validate_field(field, cur[field.key]) || (field.kind === "number" && cur[field.key] == null)) continue;
     const value = to_backend_value(field, cur[field.key]);
     if (value !== undefined) patch[field.key] = value;
   }
-  if (source_keys.some((key) => !same_value(cur[key], old[key]))) {
+  if (source_keys.some((key) => {
+    const ecosystem = DOWNLOAD_ECOSYSTEMS.find(({ id }) => key === `${id}CustomBaseUrl`);
+    if (ecosystem && current[`${ecosystem.id}Source`] !== "custom") return false;
+    return !same_value(cur[key], old[key]);
+  })) {
     const sources = {} as DownloadSources;
     for (const { id } of DOWNLOAD_ECOSYSTEMS) {
+      const source = current[`${id}Source`] as DownloadSource;
+      const customUrl = current[`${id}CustomBaseUrl`].trim();
+      if (source === "custom") {
+        try {
+          const url = new URL(customUrl);
+          if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return patch;
+        } catch { return patch; }
+      }
       sources[id] = {
-        source: current[`${id}Source`] as DownloadSource,
-        customBaseUrl: current[`${id}CustomBaseUrl`].trim() || null,
+        source,
+        customBaseUrl: source === "custom" ? customUrl : null,
         fallbackToOfficial: current[`${id}FallbackToOfficial`],
       };
     }
@@ -509,61 +539,121 @@ function build_patch(
   return patch;
 }
 
-function run_save(): void {
-  const current = values.value;
-  if (!current || !snapshot) return;
-  const patch = build_patch(current, snapshot);
-  if (Object.keys(patch).length === 0) {
-    dirty = false;
-    if (status.value !== "idle") status.value = "saved";
-    return;
+const source_keys = DOWNLOAD_ECOSYSTEMS.flatMap(({ id }) =>
+  [`${id}Source`, `${id}CustomBaseUrl`, `${id}FallbackToOfficial`]);
+
+const validation_errors = computed(() => {
+  const errors: Record<string, string> = {};
+  if (!values.value) return errors;
+  for (const field of ALL_FIELDS) {
+    const ecosystem = DOWNLOAD_ECOSYSTEMS.find(({ id }) => field.key === `${id}CustomBaseUrl`);
+    if (ecosystem && values.value[`${ecosystem.id}Source`] !== "custom") continue;
+    const value = (values.value as Record<string, unknown>)[field.key];
+    const error = validate_field(field, value) || (field.kind === "number" && value == null ? "请填写有效数字" : null);
+    if (error) errors[field.key] = error;
   }
-  status.value = "saving";
-  save_main_config(patch as Partial<MainConfig>)
-    .then(() => {
-      snapshot = { ...current };
-      dirty = false;
-      if (patch.accentColor !== undefined) apply_accent(current.accentColor);
-      status.value = "saved";
-      // 保存期间有外部变更：本地已落盘，再以磁盘（后端缓存）为准刷新一次
-      if (remote_pending) {
-        remote_pending = false;
-        refresh_from_backend();
+  return errors;
+});
+
+function has_changes(): boolean {
+  if (!values.value || !snapshot) return false;
+  return ALL_FIELDS.some(({ key }) => {
+    const ecosystem = DOWNLOAD_ECOSYSTEMS.find(({ id }) => key === `${id}CustomBaseUrl`);
+    if (ecosystem && values.value![`${ecosystem.id}Source`] !== "custom") return false;
+    return !same_value((values.value as Record<string, unknown>)[key], (snapshot as Record<string, unknown>)[key]);
+  });
+}
+
+/** Single writer. Every request captures per-field generations, not only a global dirty flag. */
+function run_save(): Promise<boolean> {
+  if (save_promise) return save_promise;
+  save_promise = (async () => {
+    while (values.value && snapshot) {
+      const current = { ...values.value };
+      const sent_generations = { ...generations };
+      const version = remote_version;
+      const patch = build_patch(current, snapshot);
+      if (!Object.keys(patch).length) {
+        dirty = has_changes();
+        status.value = dirty || Object.keys(validation_errors.value).length ? "invalid" : "saved";
+        return !dirty && !Object.keys(validation_errors.value).length;
       }
-    })
-    .catch((e) => {
-      console.error("保存全局配置失败:", e);
-      status.value = "error";
-      pushToast({
-        level: "error",
-        title: "保存全局配置失败",
-        message: String(e),
-      });
-      // 写入失败时本地改动仍然有效（dirty 保持），因此外部变更只能继续暂缓——
-      // 明确告知用户，避免看起来像“配置没有同步”。
-      if (remote_pending) {
-        pushToast({
-          level: "warning",
-          title: "配置文件在外部有变更",
-          message:
-            "本地存在未成功保存的改动，已保留本地内容；修正保存失败后可再次同步",
-        });
+      status.value = "saving";
+      try {
+        const cfg = await save_main_config(patch as Partial<MainConfig>);
+        const normalized = values_from_config(cfg);
+        const base = snapshot;
+        const merged = { ...values.value } as Record<string, unknown>;
+        // A newer event is authoritative for untouched fields; its payload is merged below.
+        for (const field of ALL_FIELDS) {
+          const key = field.key;
+          const submitted = key in patch || ("downloadSources" in patch && source_keys.includes(key));
+          const untouched = same_value((current as Record<string, unknown>)[key], (base as Record<string, unknown>)[key]);
+          if ((submitted || untouched) && generations[key] === sent_generations[key]) {
+            // Hidden URLs are local drafts, not part of the official-source payload.
+            const ecosystem = DOWNLOAD_ECOSYSTEMS.find(({ id }) => key === `${id}CustomBaseUrl`);
+            if (ecosystem && current[`${ecosystem.id}Source`] !== "custom") continue;
+            merged[key] = (normalized as Record<string, unknown>)[key];
+          }
+        }
+        // Events received before this response may describe state before our write.
+        // Preserve the acknowledged fields; incorporate remote values only elsewhere.
+        if (version !== remote_version && pending_remote) {
+          const remote = values_from_config(pending_remote) as Record<string, unknown>;
+          for (const { key } of ALL_FIELDS) {
+            if (key in patch || ("downloadSources" in patch && source_keys.includes(key))) continue;
+            (normalized as Record<string, unknown>)[key] = remote[key];
+          }
+          pending_remote = null;
+        }
+        snapshot = normalized;
+        for (const { key } of ALL_FIELDS) {
+          if (!(key in patch) && !("downloadSources" in patch && source_keys.includes(key)) &&
+              same_value((current as Record<string, unknown>)[key], (base as Record<string, unknown>)[key]) &&
+              generations[key] === sent_generations[key]) merged[key] = (normalized as Record<string, unknown>)[key];
+        }
+        values.value = merged as GlobalConfigValues;
+        apply_accent(values.value.accentColor);
+        void apply_appearance(values.value);
+      } catch (error) {
+        dirty = true;
+        status.value = "error";
+        pushToast({ level: "error", title: "保存全局配置失败", message: String(error) });
+        if (pending_remote) {
+          const remote = pending_remote;
+          pending_remote = null;
+          apply_remote(remote);
+          status.value = "error";
+        }
+        return false;
       }
-    });
+    }
+    return true;
+  })().finally(() => { save_promise = null; });
+  return save_promise;
 }
 
 function schedule_save(): void {
   if (save_timer !== null) window.clearTimeout(save_timer);
   save_timer = window.setTimeout(() => {
     save_timer = null;
-    run_save();
+    void run_save();
   }, SAVE_DEBOUNCE_MS);
+}
+
+/** Flush waits for in-flight requests and any edits made while waiting. Failure blocks close. */
+async function flush(): Promise<boolean> {
+  if (save_timer !== null) window.clearTimeout(save_timer);
+  save_timer = null;
+  if (save_promise && !(await save_promise)) return false;
+  return run_save();
 }
 
 /** 首次加载配置；重复调用共享同一请求，已加载则直接返回 */
 function load(): Promise<void> {
   if (loaded.value) return Promise.resolve();
   if (load_promise) return load_promise;
+  status.value = "loading";
   load_promise = fetch_main_config()
     .then((cfg) => {
       if (!cfg) {
@@ -592,6 +682,9 @@ function load(): Promise<void> {
  */
 function update(partial: Record<string, unknown>): void {
   if (!values.value) return;
+  for (const [key, value] of Object.entries(partial)) {
+    if (!same_value((values.value as Record<string, unknown>)[key], value)) generations[key] = ++edit_sequence;
+  }
   values.value = {
     ...values.value,
     ...(partial as Partial<GlobalConfigValues>),
@@ -606,34 +699,28 @@ function update(partial: Record<string, unknown>): void {
 
 /** 以远端配置覆盖本地（界面 + 已保存基线），并应用强调色 */
 function apply_remote(cfg: MainConfig): void {
-  values.value = values_from_config(cfg);
-  snapshot = { ...values.value };
+  const incoming = values_from_config(cfg);
+  if (!values.value || !snapshot) return;
+  const merged = { ...values.value } as Record<string, unknown>;
+  for (const { key } of ALL_FIELDS) {
+    if (same_value(merged[key], (snapshot as Record<string, unknown>)[key])) {
+      merged[key] = (incoming as Record<string, unknown>)[key];
+    }
+  }
+  snapshot = incoming;
+  values.value = merged as GlobalConfigValues;
+  dirty = has_changes();
   apply_accent(values.value.accentColor);
   void apply_appearance(values.value);
-  revision.value++;
-  status.value = "idle";
+  if (status.value !== "error") status.value = dirty ? "invalid" : "idle";
 }
 
-/** 从后端重新读取配置并覆盖本地 */
-function refresh_from_backend(): void {
-  fetch_main_config()
-    .then((cfg) => {
-      if (cfg) apply_remote(cfg);
-    })
-    .catch((e) => console.error("刷新全局配置失败:", e));
-}
-
-/**
- * 收到「配置变更」事件：配置页尚未加载时忽略（打开时会重新取最新值）；
- * 本地有未提交编辑时暂缓，避免把正在输入的内容冲掉。
- */
 function on_remote_config(cfg: MainConfig): void {
   if (!loaded.value) return;
-  if (dirty || status.value === "saving") {
-    remote_pending = true;
-    return;
-  }
+  ++remote_version;
+  if (save_promise) { pending_remote = cfg; return; }
   apply_remote(cfg);
+  if (dirty) schedule_save();
 }
 
 /**
@@ -679,5 +766,5 @@ export function bootstrap_accent(): void {
 }
 
 export function useGlobalConfigStore() {
-  return { values, loaded, status, revision, load, update };
+  return { values, loaded, status, revision, validation_errors, load, update, flush, retry: flush };
 }

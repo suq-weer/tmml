@@ -8,10 +8,28 @@ import "@mdui/icons/arrow-back.js";
 import "@mdui/icons/refresh.js";
 import DownloadToastDetail from "../components/DownloadToastDetail.vue";
 import JdkToastDetail from "../components/JdkToastDetail.vue";
-import { can_retry, ToastLevel, useToastStore } from "../libs/toast";
+import { can_retry, isTaskActive, ToastLevel, useToastStore } from "../libs/toast";
 
+import { useRoute } from "vue-router";
+import { computed, nextTick, watch } from "vue";
+const route = useRoute();
 const { notifications, removeNotification, retry_download, markAllRead } =
   useToastStore();
+
+const selectedTask = computed(() => typeof route.query.task === 'string' ? route.query.task : '');
+const groups = computed(() => [
+  { title: '进行中', items: notifications.value.filter(isTaskActive) },
+  { title: '历史通知', items: notifications.value.filter(item => !isTaskActive(item)) },
+]);
+function taskKey(item: typeof notifications.value[number]): string {
+  return item.installId ?? item.download?.installId ?? item.jdk?.id ?? '';
+}
+watch([selectedTask, () => notifications.value.map(n => n.id).join(',')], async () => {
+  await nextTick();
+  if (!selectedTask.value) return;
+  const target = document.querySelector<HTMLElement>('.selected-task');
+  target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}, { immediate: true, flush: 'post' });
 
 function level_icon(level: ToastLevel): string {
   switch (level) {
@@ -62,8 +80,11 @@ function fmt_time(ts: number): string {
       </div>
     </div>
 
-    <mdui-list v-if="notifications.length > 0" class="list">
-      <mdui-list-item v-for="n in notifications" :key="n.id" class="item">
+    <template v-if="notifications.length > 0">
+    <section v-for="group in groups" :key="group.title" class="notification-group">
+      <h3 v-if="group.items.length">{{ group.title }} · {{ group.items.length }}</h3>
+      <mdui-list v-if="group.items.length" class="list">
+      <mdui-list-item v-for="n in group.items" :key="n.id" class="item" :class="{ 'selected-task': selectedTask && selectedTask === taskKey(n) }">
         <component
           :is="'mdui-icon-' + level_icon(n.level)"
           slot="icon"
@@ -75,7 +96,9 @@ function fmt_time(ts: number): string {
           <download-toast-detail v-if="n.download" :state="n.download" />
           <jdk-toast-detail v-else-if="n.jdk" :state="n.jdk" :level="n.level" />
           <p v-else-if="n.message" class="item-message">{{ n.message }}</p>
-          <sub class="item-time">{{ fmt_time(n.timestamp) }}</sub>
+          <p v-if="n.cancelError" class="cancel-error" role="alert">取消失败：{{ n.cancelError }}</p>
+          <sub v-if="n.cancelling" role="status">正在请求取消，等待任务结束…</sub>
+          <sub class="item-time">{{ fmt_time(n.timestamp) }}{{ n.read ? ' · 已读' : '' }}</sub>
         </div>
         <mdui-button
           v-if="can_retry(n)"
@@ -90,20 +113,27 @@ function fmt_time(ts: number): string {
         <mdui-button-icon
           slot="end-icon"
           class="item-close"
+          :disabled="n.cancelling"
+          :aria-label="isTaskActive(n) ? '取消任务' : '删除通知'"
           @click="removeNotification(n.id)"
         >
           <mdui-icon-close></mdui-icon-close>
         </mdui-button-icon>
       </mdui-list-item>
     </mdui-list>
+    </section>
+    </template>
 
     <div v-else class="empty">
-      <p>暂无未读通知</p>
+      <p>暂无通知</p>
     </div>
   </div>
 </template>
 
 <style scoped>
+.notification-group h3 { font-size: 14px; color: rgb(var(--mdui-color-on-surface-variant)); }
+.cancel-error { color: rgb(var(--mdui-color-error)); margin: 4px 0; }
+.selected-task { outline: 2px solid rgb(var(--mdui-color-primary)); outline-offset: -2px; }
 .notifications-page {
   display: flex;
   flex-direction: column;
@@ -151,11 +181,11 @@ function fmt_time(ts: number): string {
 }
 
 .item-close {
-  display: none;
+  opacity: 0.65;
 }
 
-.item:hover .item-close {
-  display: block;
+.item:hover .item-close, .item:focus-within .item-close {
+  opacity: 1;
 }
 
 .empty {

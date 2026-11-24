@@ -16,7 +16,7 @@ import "@mdui/icons/tune.js";
 
 const route = useRoute();
 const router = useRouter();
-const { load } = useGlobalConfigStore();
+const { load, loaded, status, retry, validation_errors } = useGlobalConfigStore();
 
 // 进入配置页即开始加载；各区分子页面在 loaded 为真后才挂载表单，确保初值正确回显
 void load();
@@ -72,7 +72,17 @@ function goBack(): void {
       </section>
 
       <aside class="column column-right">
-        <RouteTransitionView />
+        <p v-if="!loaded && status !== 'error'" role="status">正在读取配置…</p>
+        <div v-else-if="!loaded" role="alert">
+          <p>读取配置失败，请重试。</p>
+          <mdui-button @click="load()">重新读取</mdui-button>
+        </div>
+        <template v-else>
+          <p class="save-status" role="status">{{ status === 'saving' ? '正在保存…' : status === 'error' ? '保存失败，请检查输入后重试' : status === 'saved' ? '已保存' : '修改后自动保存' }}</p>
+          <p v-if="status === 'invalid'" role="alert">部分配置尚未就绪，合法的其他修改仍会保存。{{ Object.values(validation_errors)[0] }}</p>
+          <mdui-button v-if="status === 'error'" variant="tonal" @click="retry()">重试保存</mdui-button>
+          <RouteTransitionView />
+        </template>
       </aside>
     </div>
   </div>

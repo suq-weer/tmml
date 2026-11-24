@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useToastStore } from "./toast";
+import { ensureTaskListenersReady, useToastStore } from "./toast";
 
 /**
  * JDK / JRE 运行时管理：本机扫描与从 OpenJDK 供应商下载。
@@ -101,7 +101,7 @@ export function delete_managed_jdk(javaPath: string): Promise<void> {
   return invoke<void>("delete_managed_jdk", { javaPath });
 }
 
-const { beginJdkDownload } = useToastStore();
+const { beginJdkDownload, finishJdkDownload } = useToastStore();
 
 const vendor_label = (id: JdkVendorId): string =>
   JDK_VENDORS.find((v) => v.id === id)?.label ?? id;
@@ -112,11 +112,12 @@ const vendor_label = (id: JdkVendorId): string =>
  * 立即创建进度气泡，随后由后端事件驱动进度与结果；返回值表示本次安装是否成功，
  * 调用方无论成败都应刷新运行时列表（失败时可能已经落下一部分状态）。
  */
-export function download_jdk(
+export async function download_jdk(
   vendor: JdkVendorId,
   featureVersion: number,
 ): Promise<boolean> {
-  const id = `${vendor}-${featureVersion}-${Date.now()}`;
+  await ensureTaskListenersReady();
+  const id = `jdk-${crypto.randomUUID()}`;
   beginJdkDownload({
     id,
     vendor,
@@ -127,6 +128,7 @@ export function download_jdk(
     .then(() => true)
     .catch((e) => {
       console.error("JDK 下载失败:", e);
+      finishJdkDownload({ id, vendor, featureVersion, success: false, error: String(e), javaPath: null });
       return false;
     });
 }

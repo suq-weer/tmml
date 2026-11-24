@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { useRoute } from "vue-router";
+import { provideWizardSession } from "../libs/wizard/session";
 import WizardShell from "../components/WizardShell.vue";
 import {
   ADDON_PREFIX,
@@ -10,6 +11,7 @@ import {
 } from "../libs/addon_wizard";
 
 const route = useRoute();
+provideWizardSession(ADDON_STEPS, ADDON_SUBMITTED_PATH);
 
 const step = computed(() =>
   route.path === ADDON_SUBMITTED_PATH

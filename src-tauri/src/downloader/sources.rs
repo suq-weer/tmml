@@ -132,9 +132,7 @@ fn is_cf_api(url: &reqwest::Url) -> bool {
     url.scheme() == "https" && url.host_str() == Some("api.curseforge.com") && url.port().is_none()
 }
 fn curseforge_key() -> Option<String> {
-    std::env::var("TMML_CURSEFORGE_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    crate::secrets::curseforge_api_key()
 }
 fn request_headers(
     url: &str,
@@ -153,7 +151,7 @@ fn request_headers(
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     if is_cf_api(&reqwest::Url::parse(url)?) {
-        result.push(("x-api-key".into(), key.ok_or_else(|| anyhow!("CurseForge 官方 API 不可用：请设置环境变量 TMML_CURSEFORGE_API_KEY，或选择 MCIM 镜像"))?));
+        result.push(("x-api-key".into(), key.ok_or_else(|| anyhow!("CurseForge 官方 API 不可用：内置密钥缺失，请设置环境变量 TMML_CURSEFORGE_API_KEY，或选择 MCIM 镜像"))?));
     }
     Ok(result)
 }
@@ -167,7 +165,7 @@ fn configured_reason(source: &SourceConfig, is_cf: bool, has_key: bool) -> Optio
     {
         Some("自定义来源需要有效的 http(s) URL".into())
     } else if is_cf && source.source == Source::Official && !has_key {
-        Some("CurseForge 官方 API 需要环境变量 TMML_CURSEFORGE_API_KEY；也可选择 MCIM 镜像（无需密钥）".into())
+        Some("CurseForge 官方 API 密钥缺失；可选择 MCIM 镜像（无需密钥）".into())
     } else {
         None
     }

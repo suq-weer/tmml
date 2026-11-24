@@ -2,19 +2,17 @@
 import "@mdui/icons/arrow-forward.js";
 import "@mdui/icons/link.js";
 import "@mdui/icons/warning.js";
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import StepActions from "../install/StepActions.vue";
+import StepActions from "../../components/wizard/WizardActions.vue";
 import ContentVersionPicker from "../../components/cards/ContentVersionPicker.vue";
 import {
   ADDON_INSTANCE_KEY,
-  ADDON_STEPS,
   ADDON_VERSION_KEY,
   addon_context_from_query,
   file_key,
   modpack_context_to_query,
   plan_selected_files,
-  set_addon_plan,
   type AddonPlan,
 } from "../../libs/addon_wizard";
 import {
@@ -32,6 +30,12 @@ import {
 import { single_version_to_query } from "../../libs/install_wizard";
 import { useToastStore } from "../../libs/toast";
 
+import { handoffModpackSession, useWizardSession } from "../../libs/wizard/session";
+const session = useWizardSession();
+const set_addon_plan = (value: AddonPlan | null) => {
+  session.addonPlan = value;
+  session.planTarget = `${context.value?.source}:${context.value?.projectId}:${instance_id.value}`;
+};
 const route = useRoute();
 const router = useRouter();
 const { pushToast } = useToastStore();
@@ -50,11 +54,14 @@ const instance_id = computed(() => {
 });
 
 const instance = ref<InstanceSummary | null>(null);
+const loading_instance = ref(!is_modpack.value);
+const instance_error = ref("");
 
-const selected_version = ref<ContentVersion | null>(null);
-const main_file = ref<InstallFile | null>(null);
-const dependencies = ref<InstallFile[]>([]);
-const excluded = ref<Set<string>>(new Set());
+const restored = session.planTarget === `${context.value?.source}:${context.value?.projectId}:${instance_id.value}` ? session.addonPlan : null;
+const selected_version = ref<ContentVersion | null>(restored?.version ?? null);
+const main_file = ref<InstallFile | null>(restored?.main ?? null);
+const dependencies = ref<InstallFile[]>(restored?.dependencies ?? []);
+const excluded = ref<Set<string>>(new Set(restored?.excluded));
 const resolving = ref(false);
 const resolve_error = ref("");
 const modpack_preflight = ref<ModpackPreflight | null>(null);
@@ -66,9 +73,12 @@ const filter_loader = computed(() => instance.value?.loader ?? "");
 
 async function load_instance(): Promise<void> {
   if (is_modpack.value || !instance_id.value) return;
+  loading_instance.value = true;
+  instance_error.value = "";
   try {
     const list = await list_instances_detailed();
     instance.value = list.find((item) => item.id === instance_id.value) ?? null;
+    session.targetName = instance.value?.name ?? "";
     if (!instance.value) {
       pushToast({
         level: "warning",
@@ -77,8 +87,8 @@ async function load_instance(): Promise<void> {
       });
     }
   } catch (e) {
-    console.error("读取实例列表失败:", e);
-  }
+    instance_error.value = String(e);
+  } finally { loading_instance.value = false; }
 }
 
 /** 由一个版本记录构造主文件的安装项 */
@@ -102,6 +112,7 @@ function cache_plan(): void {
   const version = selected_version.value;
   const main = main_file.value;
   if (!version || !main) {
+    session.planReady = false;
     set_addon_plan(null);
     return;
   }
@@ -120,11 +131,14 @@ function apply_dependencies(list: InstallFile[]): void {
   excluded.value = new Set(
     list.filter((file) => !file.required).map((file) => file_key(file)),
   );
+  session.planReady = true;
   cache_plan();
 }
 
 async function on_select(version: ContentVersion): Promise<void> {
+  if (session.planReady && session.addonPlan?.version.id === version.id && selected_version.value?.id === version.id) return;
   const serial = ++selection_serial;
+  session.planReady = false;
   selected_version.value = version;
   modpack_preflight.value = null;
   resolving.value = false;
@@ -141,7 +155,10 @@ async function on_select(version: ContentVersion): Promise<void> {
     resolving.value = true;
     try {
       const info = await preflight_modpack(context.value.source, version.id);
-      if (serial === selection_serial) modpack_preflight.value = info;
+      if (serial === selection_serial) {
+        modpack_preflight.value = info;
+        session.modpackPreflight = { source: context.value!.source, versionId: version.id, title: context.value!.title, mcVersion: info.mcVersion, loader: info.loader, loaderVersion: info.loaderVersion };
+      }
     } catch (e) {
       if (serial === selection_serial) resolve_error.value = String(e);
     } finally {
@@ -165,11 +182,12 @@ async function on_select(version: ContentVersion): Promise<void> {
       // 取回全部依赖（含可选），由用户在下方清单中自行取舍
       includeOptional: true,
     });
+    if (serial !== selection_serial) return;
     apply_dependencies(list);
   } catch (e) {
-    resolve_error.value = String(e);
+    if (serial === selection_serial) resolve_error.value = String(e);
   } finally {
-    resolving.value = false;
+    if (serial === selection_serial) resolving.value = false;
   }
 }
 
@@ -208,7 +226,7 @@ const modpack_loader = computed(() => modpack_preflight.value?.loader ?? "");
 const allow_next = computed(() => {
   if (!selected_version.value || !context.value) return false;
   if (is_modpack.value) return !resolving.value && !!modpack_preflight.value && !resolve_error.value;
-  if (!main_file.value || resolving.value) return false;
+  if (!main_file.value || resolving.value || resolve_error.value) return false;
   return selected_files.value.length > 0;
 });
 
@@ -234,9 +252,11 @@ async function before_next(): Promise<boolean> {
       return false;
     }
     // 进入实例创建向导：预填整合包的基线版本与加载器（在 Env 步锁定）
-    router.push({
+    handoffModpackSession(session, route.fullPath);
+    await router.push({
       path: "/install/env",
       query: {
+        wizardSession: session.id,
         ...single_version_to_query({
           id: mc_version,
           type: "release",
@@ -261,14 +281,14 @@ async function before_next(): Promise<boolean> {
     pushToast({ level: "warning", title: "请至少选择一个要安装的文件" });
     return false;
   }
-  router.push({
-    path: "/addon/confirm",
-    query: { ...route.query, [ADDON_VERSION_KEY]: version.id },
-  });
+  if (!allow_next.value || !session.planReady) return false;
+  session.completedSteps = [...new Set([...session.completedSteps, "/addon/target", "/addon/version"])];
+  await router.push({ path: "/addon/confirm", query: { ...route.query, [ADDON_VERSION_KEY]: version.id } });
   return false;
 }
 
 onMounted(load_instance);
+onUnmounted(() => { ++selection_serial; });
 </script>
 
 <template>
@@ -322,10 +342,14 @@ onMounted(load_instance);
           </sub>
         </div>
 
+        <p v-if="loading_instance" role="status">正在读取目标实例…</p>
+        <p v-else-if="instance_error || (!is_modpack && !instance)" role="alert">{{ instance_error || "目标实例不存在，请重新选择" }} <mdui-button @click="load_instance">重试</mdui-button></p>
         <ContentVersionPicker
+          v-else
           :source="context.source"
           :kind="context.kind"
           :project-id="context.projectId"
+          :selected-id="session.addonPlan?.version.id"
           :game-version="filter_game_version"
           :loader="filter_loader"
           :filter="!is_modpack"
@@ -337,6 +361,7 @@ onMounted(load_instance);
         <mdui-card variant="outlined" class="modpack-plan float-hover-card">
           <p v-if="resolving" class="plan-note">正在下载并预检整合包归档…</p>
           <p v-if="resolve_error" class="danger">预检失败：{{ resolve_error }}</p>
+          <mdui-button v-if="resolve_error" @click="on_select(selected_version!)">重新预检</mdui-button>
           <p v-for="warning in modpack_preflight?.warnings ?? []" :key="warning" class="plan-note">{{ warning }}</p>
           <div class="plan-row">
             <span>基线 Minecraft</span>
@@ -369,6 +394,7 @@ onMounted(load_instance);
           <div class="state">
             <p class="state-title error">依赖解析失败</p>
             <sub class="state-desc">{{ resolve_error }}</sub>
+            <mdui-button v-if="selected_version" @click="on_select(selected_version)">重新解析依赖</mdui-button>
           </div>
         </section>
 
@@ -432,7 +458,6 @@ onMounted(load_instance);
     </template>
 
     <StepActions
-      :steps="ADDON_STEPS"
       :allow-next="allow_next"
       :before-next="before_next"
     />

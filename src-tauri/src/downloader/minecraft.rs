@@ -70,8 +70,9 @@ pub struct MinecraftDownloader {
     app: AppHandle,
     config: MainConfig,
     cancel: Arc<AtomicBool>,
-    /// 实例文件存放目录名（通常为实例名或版本号），同时作为本次安装的 install_id
+    /// 实例文件存放目录名，与安装尝试 ID 分离
     dir_name: String,
+    install_id: String,
 }
 
 impl MinecraftDownloader {
@@ -80,12 +81,14 @@ impl MinecraftDownloader {
         config: MainConfig,
         cancel: Arc<AtomicBool>,
         dir_name: String,
+        install_id: String,
     ) -> Self {
         Self {
             app,
             config,
             cancel,
             dir_name,
+            install_id,
         }
     }
 
@@ -148,7 +151,7 @@ impl MinecraftDownloader {
         let progress = PhaseProgress::new(
             self.app.clone(),
             version_id.to_string(),
-            self.dir_name.clone(),
+            self.install_id.clone(),
             DownloadPhase::VersionJson,
             1,
             0,
@@ -284,7 +287,7 @@ impl MinecraftDownloader {
         let progress = PhaseProgress::new(
             self.app.clone(),
             version_id.to_string(),
-            self.dir_name.clone(),
+            self.install_id.clone(),
             phase,
             tasks.len() as u64,
             bytes_total,

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { useRoute } from "vue-router";
+import { provideWizardSession } from "../libs/wizard/session";
 import WizardShell from "../components/WizardShell.vue";
 import {
   INSTALL_STEPS,
@@ -10,6 +11,7 @@ import {
 import { modpack_context_from_query } from "../libs/addon_wizard";
 
 const route = useRoute();
+provideWizardSession(INSTALL_STEPS, INSTALL_SUBMITTED_PATH);
 
 /** 由整合包发起的实例创建：步骤不变，但文案与上下文不同 */
 const modpack = computed(() => modpack_context_from_query(route.query));

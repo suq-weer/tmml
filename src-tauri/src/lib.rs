@@ -1,7 +1,7 @@
 #![allow(linker_messages)]
 
-pub mod appfile;
 pub mod appearance;
+pub mod appfile;
 pub mod config;
 pub mod content;
 pub mod downloader;
@@ -13,16 +13,15 @@ pub mod loader;
 pub mod platform;
 pub mod profile;
 pub mod runtime;
+pub mod secrets;
 pub mod skin;
+mod tasks;
 pub mod theme;
 pub mod util;
 
-use std::{
-    collections::HashMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, LazyLock,
-    },
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, LazyLock,
 };
 
 use crate::{
@@ -32,21 +31,15 @@ use crate::{
         deserializer,
         minecraft::{DownloadFinished, MinecraftDownloader, DOWNLOAD_FINISHED_EVENT},
         net,
-        provider::{get_minecraft_version_paged, refresh_manifest, VersionMode, VersionPage, VER_ALL},
+        provider::{
+            get_minecraft_version_paged, refresh_manifest, VersionMode, VersionPage, VER_ALL,
+        },
     },
     util::theme_color_to_hex,
 };
-use futures_util::lock::Mutex;
 use system_theme::SystemTheme;
 use tauri::Emitter;
 use tauri_plugin_tracing::LevelFilter;
-
-/// 进行中的下载取消标志，key 为本次安装的唯一标识（install_id）
-///
-/// 原版实例创建与「附加项内容安装」共用本注册表，因此 `cancel_minecraft_download`
-/// 对两者都生效。
-pub(crate) static DOWNLOAD_CANCELS: LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// 首页「系统资源」卡片用：返回最近一次轮询间隔内的平均 CPU 占用与内存情况
 #[derive(serde::Serialize, Clone, Debug)]
@@ -171,7 +164,7 @@ pub struct ToastPayload {
     pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version_id: Option<String>,
-    /// 本次安装的唯一标识（＝实例目录名），用于多实例并发时区分进度与取消
+    /// 本次安装尝试的唯一标识（与实例目录分离），用于多实例并发时区分进度与取消
     #[serde(skip_serializing_if = "Option::is_none")]
     pub install_id: Option<String>,
     /// 本次安装的加载器类型（"fabric"/"neoforge"；纯净原版为 None），
@@ -201,7 +194,53 @@ async fn download_minecraft_version(
     instance_config: Option<instance::InstanceConfig>,
     loader: Option<loader::LoaderRequest>,
     modpack: Option<content::ModpackRequest>,
+    install_id: Option<String>,
+) -> Result<String, String> {
+    let raw = instance_name.as_deref().unwrap_or(&version_id);
+    let cleaned = instance::sanitize_dir_name(raw);
+    let dir_name = if cleaned.is_empty() {
+        instance::sanitize_dir_name(&version_id)
+    } else {
+        cleaned
+    };
+    if dir_name.is_empty() {
+        return Err("实例目录名不能为空".into());
+    }
+    let task_id = install_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let registration = tasks::register(&task_id, &dir_name)?;
+    let accepted_id = task_id.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = run_minecraft_task(
+            app,
+            version_id,
+            instance_name,
+            instance_config,
+            loader,
+            modpack,
+            task_id,
+            dir_name,
+            registration,
+        )
+        .await
+        {
+            tracing::warn!(%error, "实例安装任务结束");
+        }
+    });
+    Ok(accepted_id)
+}
+
+async fn run_minecraft_task(
+    app: tauri::AppHandle,
+    version_id: String,
+    instance_name: Option<String>,
+    instance_config: Option<instance::InstanceConfig>,
+    loader: Option<loader::LoaderRequest>,
+    modpack: Option<content::ModpackRequest>,
+    install_id: String,
+    dir_name: String,
+    registration: tasks::Registration,
 ) -> Result<(), String> {
+    let cancel = registration.cancel.clone();
     let has_loader = loader.is_some();
     let has_modpack = modpack.is_some();
     // 加载器类型/是否追加 Fabric API 在此刻即确定，随所有 toast 下发，
@@ -210,19 +249,6 @@ async fn download_minecraft_version(
     let with_fabric_api = loader.as_ref().map(|l| l.with_fabric_api);
     let config = MainConfig::get().await;
     let defaults = config.instance_defaults();
-
-    // 实例目录名即本次安装的唯一标识 install_id：同一版本可安装多个不同名实例，
-    // 进度与取消均按它隔离，避免同名版本并发安装时互相误伤。
-    let raw_dir = instance_name.clone().unwrap_or_else(|| version_id.clone());
-    let install_id = {
-        let s = instance::sanitize_dir_name(&raw_dir);
-        if s.is_empty() {
-            version_id.clone()
-        } else {
-            s
-        }
-    };
-    let dir_name = install_id.clone();
 
     let start_title = match &loader {
         Some(req) => format!(
@@ -249,19 +275,19 @@ async fn download_minecraft_version(
         },
     );
 
-    let cancel = Arc::new(AtomicBool::new(false));
-    DOWNLOAD_CANCELS
-        .lock()
-        .await
-        .insert(install_id.clone(), cancel.clone());
-
-    let downloader =
-        MinecraftDownloader::new(app.clone(), config, cancel.clone(), dir_name.clone());
+    let downloader = MinecraftDownloader::new(
+        app.clone(),
+        config,
+        cancel.clone(),
+        dir_name.clone(),
+        install_id.clone(),
+    );
     let result = run_install_with_loader(
         &downloader,
         &app,
         &version_id,
         &dir_name,
+        &install_id,
         &cancel,
         instance_name.clone(),
         instance_config,
@@ -271,17 +297,6 @@ async fn download_minecraft_version(
     )
     .await;
     let cancelled = cancel.load(Ordering::Relaxed);
-    // 仅当表中仍挂着本次的取消标志时才移除，避免并发安装同名实例时误删他人的标志
-    {
-        let mut map = DOWNLOAD_CANCELS.lock().await;
-        if map
-            .get(&install_id)
-            .is_some_and(|flag| Arc::ptr_eq(flag, &cancel))
-        {
-            map.remove(&install_id);
-        }
-    }
-
     let (success, error, toast) = if cancelled {
         (
             false,
@@ -366,6 +381,7 @@ async fn download_minecraft_version(
             error: error.clone(),
         },
     );
+    drop(registration);
     match error {
         Some(e) => Err(e),
         None => Ok(()),
@@ -379,6 +395,7 @@ async fn run_install_with_loader(
     app: &tauri::AppHandle,
     version_id: &str,
     dir_name: &str,
+    install_id: &str,
     cancel: &Arc<AtomicBool>,
     instance_name: Option<String>,
     instance_config: Option<instance::InstanceConfig>,
@@ -418,7 +435,7 @@ async fn run_install_with_loader(
             base: content.clone(),
             app: app.clone(),
             version_id: version_id.to_string(),
-            install_id: dir_name.to_string(),
+            install_id: install_id.to_string(),
             cancel: cancel.clone(),
         };
         loader::install_loader(
@@ -433,15 +450,8 @@ async fn run_install_with_loader(
 
     // 3. 应用整合包（若选择）：在原版与加载器就绪后，把整合包内容铺入同一实例目录
     if let Some(pack) = prepared {
-        content::modpack::apply(
-            app,
-            &game_dir,
-            pack,
-            version_id,
-            dir_name,
-            cancel.clone(),
-        )
-        .await?;
+        content::modpack::apply(app, &game_dir, pack, version_id, install_id, cancel.clone())
+            .await?;
     }
 
     // 4. 创建实例（注册到实例列表）
@@ -466,13 +476,10 @@ async fn list_loader_versions(
         .map_err(|e| e.to_string())
 }
 
-/// 取消指定安装（`install_id` 即实例目录名，与原版下载/加载器安装共用同一标识）
+/// 按安装尝试 ID 取消，原版下载、加载器与附加项共用同一标识。
 #[tauri::command]
 async fn cancel_minecraft_download(install_id: String) -> Result<(), String> {
-    let map = DOWNLOAD_CANCELS.lock().await;
-    if let Some(flag) = map.get(&install_id) {
-        flag.store(true, Ordering::Relaxed);
-    }
+    tasks::cancel(&install_id);
     Ok(())
 }
 
@@ -503,9 +510,18 @@ async fn search_content(
     offset: Option<u32>,
     limit: Option<u32>,
 ) -> Result<content::ContentPage, String> {
-    content::search(source, kind, query, game_version, loader, sort, offset, limit)
-        .await
-        .map_err(|e| e.to_string())
+    content::search(
+        source,
+        kind,
+        query,
+        game_version,
+        loader,
+        sort,
+        offset,
+        limit,
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// 列出某项目的全部版本（可按游戏版本 / 加载器过滤）
@@ -573,10 +589,43 @@ async fn install_content(
     kind: content::ContentKind,
     files: Vec<content::InstallFile>,
     install_id: String,
-) -> Result<(), String> {
-    content::install::install_content(app, instance_id, kind, files, install_id)
+) -> Result<String, String> {
+    if files.is_empty() || kind.install_dir().is_none() {
+        return Err("没有可安装的内容文件".into());
+    }
+    for file in &files {
+        content::install::sanitize_file_name(&file.filename).map_err(|e| e.to_string())?;
+    }
+    let info = instance::get(&instance_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "目标实例不存在".to_string())?;
+    let target_dir = instance::game_dir(&instance_id).map_err(|e| e.to_string())?;
+    if !target_dir.is_dir() {
+        return Err("目标实例目录不存在".into());
+    }
+    // Resolve registry aliases to the same directory key used by vanilla installs.
+    let target = target_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "目标实例目录名无效".to_string())?;
+    let registration = tasks::register(&install_id, target)?;
+    let accepted_id = install_id.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = content::install::install_content(
+            app,
+            instance_id,
+            kind,
+            files,
+            install_id,
+            info,
+            registration,
+        )
         .await
-        .map_err(|e| e.to_string())
+        {
+            tracing::warn!(%error, "内容安装任务结束");
+        }
+    });
+    Ok(accepted_id)
 }
 
 /// 获取单个实例的完整信息（含配置），不存在返回 null

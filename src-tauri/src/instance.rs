@@ -150,8 +150,8 @@ pub fn create(
     let config = merge_with_defaults(config.unwrap_or_default(), defaults);
 
     // 重装同名实例时保留原始创建时间，避免被刷新为当前时间
-    let created_at = load_existing_created_at(dir_name)
-        .unwrap_or_else(|| OffsetDateTime::now_utc().to_string());
+    let created_at =
+        load_existing_created_at(dir_name).unwrap_or_else(|| OffsetDateTime::now_utc().to_string());
     let info = InstanceInfo {
         id: dir_name.to_string(),
         version_id: version_id.to_string(),
@@ -244,7 +244,10 @@ const MAX_INSTANCE_ICON_BYTES: usize = 4 * 1024 * 1024;
 
 /// 目录名是否可安全用作实例目录（挡掉路径穿越与空名）
 fn is_safe_dir_name(dir_name: &str) -> bool {
-    !dir_name.is_empty() && !dir_name.contains('/') && !dir_name.contains('\\') && !dir_name.contains("..")
+    !dir_name.is_empty()
+        && !dir_name.contains('/')
+        && !dir_name.contains('\\')
+        && !dir_name.contains("..")
 }
 
 /// 按魔数判断图片 MIME；不是已知图片格式时返回 None

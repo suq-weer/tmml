@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import "@mdui/icons/check.js";
 import "@mdui/icons/refresh.js";
-import { onMounted, ref, watch } from "vue";
+import { onMounted, onUnmounted, ref, watch } from "vue";
 import {
   type ContentKind,
   type ContentSource,
@@ -18,6 +18,7 @@ const props = withDefaults(
     source: ContentSource;
     kind: ContentKind;
     projectId: string;
+    selectedId?: string;
     /** 目标实例的 Minecraft 版本（空串表示不过滤） */
     gameVersion?: string;
     /** 目标实例的加载器（空串表示不过滤） */
@@ -54,7 +55,8 @@ async function load(): Promise<void> {
     if (current !== token) return;
     versions.value = list;
     // 默认选中第一条可下载版本；保留不可下载项以展示授权/手动下载原因。
-    const first = list.find((version) => version.files.length > 0 && !version.downloadUnavailableReason);
+    const available = list.filter(version => version.files.length > 0 && !version.downloadUnavailableReason);
+    const first = available.find(version => version.id === props.selectedId) ?? available[0];
     if (first) {
       selected_id.value = first.id;
       emit("select", first);
@@ -95,6 +97,7 @@ watch(
 );
 
 onMounted(load);
+onUnmounted(() => { ++token; });
 
 defineExpose({ reload: load });
 </script>

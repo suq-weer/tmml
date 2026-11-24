@@ -318,7 +318,8 @@ mod tests {
 
     #[test]
     fn parses_release_file() {
-        let text = "IMPLEMENTOR=\"Eclipse Adoptium\"\nJAVA_VERSION=\"21.0.2\"\nMODULES=\"java.base\"\n";
+        let text =
+            "IMPLEMENTOR=\"Eclipse Adoptium\"\nJAVA_VERSION=\"21.0.2\"\nMODULES=\"java.base\"\n";
         let info = parse_release_file(text);
         assert_eq!(info.version.as_deref(), Some("21.0.2"));
         assert_eq!(info.vendor.as_deref(), Some("Eclipse Adoptium"));
@@ -326,7 +327,8 @@ mod tests {
 
     #[test]
     fn falls_back_to_java_vendor() {
-        let info = parse_release_file("JAVA_VERSION=\"1.8.0_392\"\nJAVA_VENDOR=\"Oracle Corporation\"\n");
+        let info =
+            parse_release_file("JAVA_VERSION=\"1.8.0_392\"\nJAVA_VENDOR=\"Oracle Corporation\"\n");
         assert_eq!(info.vendor.as_deref(), Some("Oracle Corporation"));
     }
 

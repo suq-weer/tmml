@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive } from "vue";
+import { reactive, watch } from "vue";
 import {
   type EnumFieldSpec,
   type FieldSpec,
@@ -18,7 +18,7 @@ const props = withDefaults(
     schema: FormSchema;
     title?: string;
     subtitle?: string;
-    /** 初始值（只用于首次渲染，之后以卡片内部编辑为准） */
+    /** 父值按字段同步；语义相同的回声保留正在输入的原文。 */
     modelValue?: Record<string, unknown>;
   }>(),
   { title: "", subtitle: "", modelValue: () => ({}) },
@@ -47,8 +47,20 @@ for (const field of flatten_fields(props.schema)) {
   }
 }
 
+watch([() => props.modelValue, () => props.schema], ([next]) => {
+  for (const field of flatten_fields(props.schema)) {
+    const value = next[field.key];
+    if (value === undefined || JSON.stringify(value) === JSON.stringify(values[field.key])) continue;
+    values[field.key] = value;
+    if (field.kind === "number") raw_text[field.key] = typeof value === "number" ? String(value) : "";
+    if (field.kind === "args") raw_text[field.key] = Array.isArray(value) ? value.join(" ") : "";
+  }
+  validate();
+}, { deep: true, flush: "sync" });
+
 function commit(): void {
-  emit("update:modelValue", { ...values });
+  validate();
+  emit("update:modelValue", Object.fromEntries(flatten_fields(props.schema).map(({ key }) => [key, values[key]])));
 }
 
 function clearError(key: string): void {
@@ -242,7 +254,8 @@ defineExpose({ validate, firstError, reset, errors });
             <template v-else-if="field.kind === 'number'">
               <mdui-text-field
                 variant="outlined"
-                type="number"
+                type="text"
+                inputmode="decimal"
                 :label="field.label"
                 :placeholder="field.placeholder"
                 :suffix="asNumberField(field).suffix"
@@ -302,7 +315,7 @@ defineExpose({ validate, firstError, reset, errors });
                 class="support tokens"
                 >已解析 {{ args_token_count(field) }} 个参数</span
               >
-              <span v-if="errors[field.key]" class="support error">{{
+              <span v-if="errors[field.key]" class="support error" role="alert">{{
                 errors[field.key]
               }}</span>
             </div>

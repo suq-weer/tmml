@@ -171,7 +171,10 @@ async fn download_file<F: FnMut(u64, u64, u64)>(
         tokio::fs::create_dir_all(parent).await?;
     }
     let tmp = part_path(dest);
-    let existing = tokio::fs::metadata(&tmp).await.map(|m| m.len()).unwrap_or(0);
+    let existing = tokio::fs::metadata(&tmp)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
 
     let mut request = HTTP_CLIENT.get(url);
     if existing > 0 {
@@ -197,7 +200,10 @@ async fn download_file<F: FnMut(u64, u64, u64)>(
     let mut hasher = Sha1::new();
     let mut file = if resume {
         hash_existing(&tmp, &mut hasher).await?;
-        tokio::fs::OpenOptions::new().append(true).open(&tmp).await?
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&tmp)
+            .await?
     } else {
         tokio::fs::File::create(&tmp).await?
     };
@@ -334,7 +340,12 @@ pub async fn download_and_install(
             Some(java_path.clone()),
         ),
         Err(e) => {
-            tracing::warn!("JDK 安装失败（{} Java {}）: {}", vendor.id(), feature_version, e);
+            tracing::warn!(
+                "JDK 安装失败（{} Java {}）: {}",
+                vendor.id(),
+                feature_version,
+                e
+            );
             emit_finished(
                 &app,
                 &id,
@@ -418,23 +429,17 @@ async fn run_install(
     .await
     .context("解压任务异常终止")??;
 
-    let home = locate_java_home(&extract_dir).ok_or_else(|| {
-        anyhow!(
-            "解压后未找到 bin/{}，归档结构可能已变化",
-            java_bin_name()
-        )
-    })?;
+    let home = locate_java_home(&extract_dir)
+        .ok_or_else(|| anyhow!("解压后未找到 bin/{}，归档结构可能已变化", java_bin_name()))?;
 
     let target = root.join(format!("{}-{}", vendor.id(), feature_version));
     if tokio::fs::try_exists(&target).await.unwrap_or(false) {
-        tokio::fs::remove_dir_all(&target)
-            .await
-            .with_context(|| {
-                format!(
-                    "清理既有目录 {} 失败（请先关闭正在使用该 Java 的实例）",
-                    target.display()
-                )
-            })?;
+        tokio::fs::remove_dir_all(&target).await.with_context(|| {
+            format!(
+                "清理既有目录 {} 失败（请先关闭正在使用该 Java 的实例）",
+                target.display()
+            )
+        })?;
     }
     tokio::fs::rename(&home, &target)
         .await
@@ -488,7 +493,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tmml-jdk-test-{}-{}", tag, std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("tmml-jdk-test-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

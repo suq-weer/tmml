@@ -5,10 +5,9 @@ import "@mdui/icons/search.js";
 import "@mdui/icons/folder-open.js";
 import { computed, onMounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import StepActions from "../install/StepActions.vue";
+import StepActions from "../../components/wizard/WizardActions.vue";
 import {
   ADDON_INSTANCE_KEY,
-  ADDON_STEPS,
   addon_context_from_query,
   addon_context_to_query,
 } from "../../libs/addon_wizard";
@@ -18,6 +17,8 @@ import {
   list_instances_detailed,
 } from "../../libs/content";
 
+import { useWizardSession } from "../../libs/wizard/session";
+const session = useWizardSession();
 const route = useRoute();
 const router = useRouter();
 
@@ -74,6 +75,8 @@ function loader_label(loader: string | null): string {
 
 function pick(instance: InstanceSummary): void {
   if (!context.value) return;
+  session.completedSteps = ["/addon/target"];
+  session.targetName = instance.name;
   router.push({
     path: "/addon/version",
     query: {
@@ -176,7 +179,6 @@ onMounted(() => {
     </section>
 
     <StepActions
-      :steps="ADDON_STEPS"
       :allow-next="!!selected_id"
     />
   </div>

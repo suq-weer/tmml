@@ -187,7 +187,7 @@ export function validate_field(
       return null;
     }
     case "number": {
-      const text = (raw ?? "").trim();
+      const text = (raw ?? (value == null ? "" : String(value))).trim();
       if (text.length === 0) {
         return field.required ? `请填写「${field.label}」` : null;
       }
@@ -214,8 +214,8 @@ export function validate_field(
       return null;
     }
     case "enum": {
-      if (!field.required) return null;
-      if (!(typeof value === "string" && value.length > 0)) {
+      if (!field.required && value === "") return null;
+      if (!(typeof value === "string" && field.options.some((option) => option.value === value))) {
         return `请选择「${field.label}」`;
       }
       return null;
@@ -231,7 +231,7 @@ export function validate_field(
       return null;
     }
     case "boolean":
-      return null;
+      return typeof value === "boolean" ? null : `「${field.label}」必须是开关值`;
   }
 }
 

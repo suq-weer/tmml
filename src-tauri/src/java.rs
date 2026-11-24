@@ -342,31 +342,136 @@ mod tests {
 
     #[test]
     fn requirement_boundaries_by_release() {
-        assert_eq!(required_java("1.16.5", None), JavaRequirement { major: 8, require_64bit: false });
-        assert_eq!(required_java("1.17", None), JavaRequirement { major: 16, require_64bit: false });
-        assert_eq!(required_java("1.17.1", None), JavaRequirement { major: 16, require_64bit: false });
-        assert_eq!(required_java("1.18-pre2", None), JavaRequirement { major: 17, require_64bit: false });
-        assert_eq!(required_java("1.19.4", None), JavaRequirement { major: 17, require_64bit: false });
-        assert_eq!(required_java("1.20.4", None), JavaRequirement { major: 17, require_64bit: false });
-        assert_eq!(required_java("1.20.5", None), JavaRequirement { major: 21, require_64bit: true });
-        assert_eq!(required_java("1.21.1", None), JavaRequirement { major: 21, require_64bit: true });
-        assert_eq!(required_java("26.1", None), JavaRequirement { major: 25, require_64bit: true });
+        assert_eq!(
+            required_java("1.16.5", None),
+            JavaRequirement {
+                major: 8,
+                require_64bit: false
+            }
+        );
+        assert_eq!(
+            required_java("1.17", None),
+            JavaRequirement {
+                major: 16,
+                require_64bit: false
+            }
+        );
+        assert_eq!(
+            required_java("1.17.1", None),
+            JavaRequirement {
+                major: 16,
+                require_64bit: false
+            }
+        );
+        assert_eq!(
+            required_java("1.18-pre2", None),
+            JavaRequirement {
+                major: 17,
+                require_64bit: false
+            }
+        );
+        assert_eq!(
+            required_java("1.19.4", None),
+            JavaRequirement {
+                major: 17,
+                require_64bit: false
+            }
+        );
+        assert_eq!(
+            required_java("1.20.4", None),
+            JavaRequirement {
+                major: 17,
+                require_64bit: false
+            }
+        );
+        assert_eq!(
+            required_java("1.20.5", None),
+            JavaRequirement {
+                major: 21,
+                require_64bit: true
+            }
+        );
+        assert_eq!(
+            required_java("1.21.1", None),
+            JavaRequirement {
+                major: 21,
+                require_64bit: true
+            }
+        );
+        assert_eq!(
+            required_java("26.1", None),
+            JavaRequirement {
+                major: 25,
+                require_64bit: true
+            }
+        );
         assert_eq!(
             required_java("26.1-snapshot-1", None),
-            JavaRequirement { major: 25, require_64bit: true }
+            JavaRequirement {
+                major: 25,
+                require_64bit: true
+            }
         );
     }
 
     #[test]
     fn requirement_boundaries_by_snapshot() {
-        assert_eq!(required_java("21w18a", None), JavaRequirement { major: 8, require_64bit: false });
-        assert_eq!(required_java("21w19a", None), JavaRequirement { major: 16, require_64bit: false });
-        assert_eq!(required_java("21w30a", None), JavaRequirement { major: 16, require_64bit: false });
-        assert_eq!(required_java("21w37a", None), JavaRequirement { major: 17, require_64bit: false });
-        assert_eq!(required_java("23w40a", None), JavaRequirement { major: 17, require_64bit: false });
-        assert_eq!(required_java("24w14a", None), JavaRequirement { major: 21, require_64bit: true });
-        assert_eq!(required_java("25w10a", None), JavaRequirement { major: 21, require_64bit: true });
-        assert_eq!(required_java("26w05a", None), JavaRequirement { major: 25, require_64bit: true });
+        assert_eq!(
+            required_java("21w18a", None),
+            JavaRequirement {
+                major: 8,
+                require_64bit: false
+            }
+        );
+        assert_eq!(
+            required_java("21w19a", None),
+            JavaRequirement {
+                major: 16,
+                require_64bit: false
+            }
+        );
+        assert_eq!(
+            required_java("21w30a", None),
+            JavaRequirement {
+                major: 16,
+                require_64bit: false
+            }
+        );
+        assert_eq!(
+            required_java("21w37a", None),
+            JavaRequirement {
+                major: 17,
+                require_64bit: false
+            }
+        );
+        assert_eq!(
+            required_java("23w40a", None),
+            JavaRequirement {
+                major: 17,
+                require_64bit: false
+            }
+        );
+        assert_eq!(
+            required_java("24w14a", None),
+            JavaRequirement {
+                major: 21,
+                require_64bit: true
+            }
+        );
+        assert_eq!(
+            required_java("25w10a", None),
+            JavaRequirement {
+                major: 21,
+                require_64bit: true
+            }
+        );
+        assert_eq!(
+            required_java("26w05a", None),
+            JavaRequirement {
+                major: 25,
+                require_64bit: true
+            }
+        );
     }
 
     #[test]
@@ -380,7 +485,13 @@ mod tests {
 
     #[test]
     fn unknown_version_is_permissive() {
-        assert_eq!(required_java("", None), JavaRequirement { major: 8, require_64bit: false });
+        assert_eq!(
+            required_java("", None),
+            JavaRequirement {
+                major: 8,
+                require_64bit: false
+            }
+        );
         assert_eq!(required_java("not-a-version", None).major, 8);
     }
 }

@@ -59,9 +59,11 @@ NeoForge 镜像列表并不兼容官方 Maven 列表 JSON。1.20.1 的 `version`
 
 ## CurseForge 官方 key
 
-官方 API 需要自行申请的 API key。当前接入通过启动 TMML 进程时的环境变量 `TMML_CURSEFORGE_API_KEY` 提供；没有配置时界面显示原因，可改选无需该 key 的 MCIM。
+官方 API 需要自行申请的 API key，现已随构建内置（`src-tauri/src/secrets.rs`），默认无需配置；环境变量 `TMML_CURSEFORGE_API_KEY` 优先，可在不重新编译的情况下替换。没有可用 key 时界面显示原因，可改选无需该 key 的 MCIM。
 
-不要把 key 写入共享项目配置、下载 URL 或日志。key 不属于 `MainConfig`，不通过配置广播发送至前端。仅官方 API 请求可以携带 key；镜像、CDN、自定义服务及跨域重定向不能收到它。更改环境变量后需重新启动应用进程。
+不要把 key 写入共享项目配置、下载 URL 或日志。key 不属于 `MainConfig`，不通过配置广播发送至前端。仅官方 API 请求可以携带 key；镜像、CDN、自定义服务及跨域重定向不能收到它。
+
+内置 key 会出现在发布二进制中，无法做到保密；仓库若公开，源码同样会暴露该 key。请按 Overwolf 的第三方 API 条款控制配额，必要时改用自有 key。
 
 平台没有返回可下载 URL 时，启动器不能自行拼接 CDN 地址绕过分发限制。必需依赖或必需整合包文件无法获取时，应停止并说明原因，而不是生成缺失必需内容却显示成功的实例。
 

@@ -2,13 +2,12 @@
 import { computed, nextTick, onMounted, ref } from "vue";
 import { useRoute } from "vue-router";
 import SchemaFormCard from "../../components/cards/SchemaFormCard.vue";
-import StepActions from "./StepActions.vue";
+import StepActions from "../../components/wizard/WizardActions.vue";
 import { single_version_from_query } from "../../libs/install_wizard";
 import {
   INSTANCE_CUSTOMIZE_SCHEMA,
   type InstanceCustomizeValues,
-  get_customize_values,
-  set_customize_values,
+  defaults_customize_values,
   set_instance_name_context,
 } from "../../libs/instance_customize";
 import { list_instances } from "../../libs/instance";
@@ -17,6 +16,8 @@ import { useToastStore } from "../../libs/toast";
 import "@mdui/icons/coffee.js";
 import "@mdui/icons/refresh.js";
 
+import { useWizardSession } from "../../libs/wizard/session";
+const session = useWizardSession();
 const route = useRoute();
 const { pushToast } = useToastStore();
 
@@ -24,9 +25,8 @@ const version = computed(() => single_version_from_query(route.query));
 const version_id = computed(() => String(version.value?.id ?? ""));
 const cardRef = ref<InstanceType<typeof SchemaFormCard> | null>(null);
 
-const customize = ref<InstanceCustomizeValues>(
-  get_customize_values(version_id.value),
-);
+session.customize ??= defaults_customize_values(version_id.value);
+const customize = ref<InstanceCustomizeValues>(session.customize);
 
 // ---- 本机 Java 运行时（与「设置 → Java 管理」共用扫描） ----
 
@@ -60,7 +60,7 @@ function select_java(path: string): void {
 
 function set_values(next: InstanceCustomizeValues): void {
   customize.value = next;
-  set_customize_values(next);
+  session.customize = next;
 }
 
 function runtime_label(entry: JavaInstallation): string {
@@ -77,9 +77,11 @@ function major_label(entry: JavaInstallation): string {
 
 /** 加载本地实例列表作为查重上下文；列表就绪后重新校验名称字段（可能命中“同名/默认版本已存在”） */
 let nameContextReady: Promise<void> = Promise.resolve();
+const name_context_error = ref("");
 
 function loadNameContext(): Promise<void> {
   if (!version_id.value) return Promise.resolve();
+  name_context_error.value = "";
   return (async () => {
     try {
       const instances = await list_instances();
@@ -88,7 +90,7 @@ function loadNameContext(): Promise<void> {
       // 校验整表：会把「实例名称」字段的查重/合法性问题直接回显在输入框下方
       cardRef.value?.validate();
     } catch (e) {
-      console.error("读取本地实例列表失败，跳过名称查重:", e);
+      name_context_error.value = String(e);
     }
   })();
 }
@@ -106,6 +108,10 @@ function onUpdate(values: Record<string, unknown>): void {
 async function beforeNext(): Promise<boolean> {
   // 查重依赖本地实例列表，务必等它加载完成后再放行，避免“默认名称撞已装实例”被跳过
   await nameContextReady;
+  if (name_context_error.value) {
+    await loadNameContext();
+    if (name_context_error.value) { session.error = `读取已有实例失败：${name_context_error.value}`; return false; }
+  }
   const card = cardRef.value;
   if (!card) return true;
   if (card.validate()) return true;

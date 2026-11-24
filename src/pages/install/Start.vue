@@ -2,26 +2,27 @@
 import "@mdui/icons/task-alt.js";
 import { computed, ref } from "vue";
 import { useRoute } from "vue-router";
-import StepActions from "./StepActions.vue";
+import StepActions from "../../components/wizard/WizardActions.vue";
 import {
-  create_instance,
   type InstanceConfig,
   type LoaderRequest,
 } from "../../libs/instance";
 import { single_version_from_query } from "../../libs/install_wizard";
 import { modpack_context_from_query } from "../../libs/addon_wizard";
 import type { ModpackRequest } from "../../libs/content";
+import { submitInstanceInstall } from "../../libs/tasks/submit";
 import {
   build_instance_config,
-  get_customize_values,
+  defaults_customize_values,
   instance_display_name,
   type InstanceCustomizeValues,
 } from "../../libs/instance_customize";
 import { SUPPORTED_LOADERS, type LoaderId } from "../../libs/loader";
-import { get_loader_choice } from "../../libs/loader_choice";
+import { useWizardSession } from "../../libs/wizard/session";
 import { neo_forge_supported } from "../../libs/mc_version";
-import { register_retry, useToastStore } from "../../libs/toast";
+import { useToastStore } from "../../libs/toast";
 
+const session = useWizardSession();
 const route = useRoute();
 const { pushToast } = useToastStore();
 
@@ -56,7 +57,7 @@ const choice = computed<LoaderRequest | null>(() => {
     if (!pack.loaderVersion || !SUPPORTED_LOADERS.some((l) => l.id === pack.loader)) return null;
     return { kind: pack.loader as LoaderId, version: pack.loaderVersion, withFabricApi: false };
   }
-  return get_loader_choice(version_id.value);
+  return session.loaderChoice;
 });
 
 const loader = computed(() => {
@@ -65,12 +66,14 @@ const loader = computed(() => {
 });
 
 const customize = ref<InstanceCustomizeValues>(
-  get_customize_values(version_id.value),
+  session.customize ?? defaults_customize_values(version_id.value),
 );
 
 const instance_name = computed(() =>
   version.value ? instance_display_name(customize.value, version_id.value) : "",
 );
+
+
 
 function arg_count(values: InstanceCustomizeValues, key: "jvmArgs" | "gameArgs" | "launchCommandPrefix" | "launchCommandSuffix"): number {
   return values[key].length;
@@ -122,45 +125,17 @@ function build_request(): InstallRequest | null {
   };
 }
 
-/**
- * 发起（或重试）下载任务。
- *
- * 每次提交都重新登记一次重试动作：任务以 error 结束时，通知卡片上会出现「重试」按钮，
- * 点击即以同一份参数重新发起。`.tmml-part` 续传与「已存在文件跳过」使重试等价于断点续传，
- * 不会把已下载的内容重来一遍。
- *
- * 认证用的匹配条件与后端开始事件携带的字段对齐（版本 + 是否整合包 + 加载器类型），
- * 以免并发提交时认领到别人的 Toast 条目。
- */
-async function submit(request: InstallRequest): Promise<void> {
-  register_retry(
-    (payload) =>
-      payload.versionId === request.versionId &&
-      (payload.isModpack ?? false) === !!request.modpack &&
-      (payload.loaderKind ?? null) === (request.loader?.kind ?? null),
-    () => submit(request),
-  );
-  await create_instance(
-    request.versionId,
-    request.instanceName,
-    request.config,
-    request.loader,
-    request.modpack,
-  );
-}
-
 /** 直接发起下载任务并放行提交页，不等待下载过程（进度由后端 toast 事件驱动） */
-function startTask(): boolean {
+async function startTask(): Promise<boolean> {
   const request = build_request();
   if (!request) return false;
-  submit(request).catch((e) => {
-    pushToast({
-      level: "error",
-      title: "提交下载任务失败",
-      message: String(e),
-    });
-  });
-  return true;
+  try {
+    session.taskId = await submitInstanceInstall(request);
+    return true;
+  } catch (error) {
+    pushToast({ level: "error", title: "提交下载任务失败", message: String(error) });
+    return false;
+  }
 }
 </script>
 

@@ -5,17 +5,15 @@ import '@mdui/icons/warning--outlined.js';
 import '@mdui/icons/error--outlined.js';
 import '@mdui/icons/close.js';
 import '@mdui/icons/refresh.js';
-import { listen } from '@tauri-apps/api/event';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useRunningStore } from '../libs/running';
 import {
-    can_retry, DownloadProgressPayload, JdkFinishedPayload, JdkProgressPayload, PHASE_LABELS,
-    ToastItem, ToastLevel, ToastPayload, useToastStore,
+    can_retry, disposeTaskListeners, ensureTaskListenersReady, PHASE_LABELS,
+    ToastItem, ToastLevel, useToastStore,
 } from '../libs/toast';
 
 const {
-    toasts, pushToast, dismissToast, handleDownloadProgress,
-    handleJdkProgress, finishJdkDownload, retry_download,
+    toasts, pushToast, dismissToast, retry_download,
 } = useToastStore();
 const { dockClearance } = useRunningStore();
 
@@ -38,33 +36,16 @@ const max_visible = computed(() =>
 
 const visible_toasts = computed(() => toasts.value.slice(-max_visible.value));
 
-let unlisten_toast: (() => void) | null = null;
-let unlisten_progress: (() => void) | null = null;
-let unlisten_jdk_progress: (() => void) | null = null;
-let unlisten_jdk_finished: (() => void) | null = null;
-
-onMounted(async () => {
+onMounted(() => {
     window.addEventListener('resize', on_resize);
-    unlisten_toast = await listen<ToastPayload>('toast', (e) => {
-        pushToast(e.payload);
-    });
-    unlisten_progress = await listen<DownloadProgressPayload>('minecraft-download-progress', (e) => {
-        handleDownloadProgress(e.payload);
-    });
-    unlisten_jdk_progress = await listen<JdkProgressPayload>('jdk-download-progress', (e) => {
-        handleJdkProgress(e.payload);
-    });
-    unlisten_jdk_finished = await listen<JdkFinishedPayload>('jdk-download-finished', (e) => {
-        finishJdkDownload(e.payload);
+    void ensureTaskListenersReady().catch(error => {
+        pushToast({ level: 'error', title: '任务监听初始化失败', message: String(error) });
     });
 });
 
 onUnmounted(() => {
     window.removeEventListener('resize', on_resize);
-    unlisten_toast?.();
-    unlisten_progress?.();
-    unlisten_jdk_progress?.();
-    unlisten_jdk_finished?.();
+    disposeTaskListeners();
 });
 
 function level_icon(level: ToastLevel): string {
@@ -92,6 +73,8 @@ function fmt_bytes(n: number): string {
 }
 
 function toast_body(t: ToastItem): string {
+    if (t.cancelling) return '取消中，等待任务结束…';
+    if (t.cancelError) return `取消失败：${t.cancelError}`;
     if (t.jdk) {
         const d = t.jdk;
         if (d.finished) return d.message ?? '';
