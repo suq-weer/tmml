@@ -111,6 +111,7 @@ fn emit_log(app: &AppHandle, session_id: u64, text: String, kind: &str) {
 // | 会话注册表 |
 
 struct SessionHandle {
+    instance_id: String,
     cancel: Arc<AtomicBool>,
     killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>>,
 }
@@ -118,6 +119,13 @@ struct SessionHandle {
 static SESSIONS: LazyLock<Mutex<HashMap<u64, SessionHandle>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn has_active_instance(instance_id: &str) -> bool {
+    SESSIONS
+        .lock()
+        .map(|reg| reg.values().any(|s| s.instance_id == instance_id))
+        .unwrap_or(true)
+}
 
 fn drop_session(session_id: u64) {
     if let Ok(mut reg) = SESSIONS.lock() {
@@ -211,6 +219,15 @@ pub async fn launch_minecraft(app: AppHandle, instance_id: String) -> Result<Lau
         .join("log_configs")
         .join(&content.logging.client.file.id);
 
+    let _guard = instance::LIFECYCLE_LOCK.lock().map_err(|e| e.to_string())?;
+    // 预检期间有异步读取；删除可能已完成，注册会话前重新确认实例还在。
+    if instance::get(&instance_id)
+        .map_err(|e| e.to_string())?
+        .is_none()
+        || !client_jar.exists()
+    {
+        return Err("实例已被删除，请刷新实例列表".to_string());
+    }
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -220,6 +237,7 @@ pub async fn launch_minecraft(app: AppHandle, instance_id: String) -> Result<Lau
         reg.insert(
             session_id,
             SessionHandle {
+                instance_id: instance_id.clone(),
                 cancel: cancel.clone(),
                 killer: Arc::new(Mutex::new(None)),
             },

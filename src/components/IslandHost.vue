@@ -1,5 +1,18 @@
 <script lang="ts" setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import '@mdui/icons/info--outlined.js';
+import '@mdui/icons/check-circle--outlined.js';
+import '@mdui/icons/warning--outlined.js';
+import '@mdui/icons/error--outlined.js';
+import '@mdui/icons/close.js';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import DownloadIslandPanel from './DownloadIslandPanel.vue';
+import { islandPanelGeom, ISLAND_DOCK_BOTTOM as DOCK_BOTTOM, ISLAND_PANEL_BOTTOM, ISLAND_PANEL_RADIUS as PANEL_RADIUS } from '../libs/island_layout';
+import { notificationIcon } from '../libs/notification_presentation';
+import {
+  useNotificationStore, type NotificationItem, type NotificationPayload,
+  type DownloadProgressPayload, type JdkProgressPayload, type JdkFinishedPayload,
+} from '../libs/notifications';
 import RunningDaemonPanel from "./running/RunningDaemonPanel.vue";
 import RunningPill from "./running/RunningPill.vue";
 import {
@@ -19,14 +32,14 @@ import {
 import {
   dispose_session_events,
   init_session_events,
-  promote_session,
+  promote_session as promoteRunningSession,
   useRunningStore,
   type PillRole,
   type RunningSession,
 } from "../libs/running";
 
 /**
- * 灵动岛宿主：把「Dock 胶囊」与「守护进程面板」编排成同一连续体。
+ * 灵动岛宿主：统一编排实例、下载任务与仅展开的即时通知。
  *
  * 关键约定
  * - Dock 胶囊在形变期间以「槽位角色」参与布局：
@@ -42,24 +55,58 @@ import {
  *   内容不再「跟着胶囊宽度抖动」，也省掉每帧的整棵子树回流；内容的显隐一律走淡入淡出。
  */
 const {
-  sessions,
-  expandedId,
-  dockClearance,
+  sessions: runningSessions,
+  expandedId: runningExpandedId,
   logsBySid,
-  expand_session,
-  promote_on_collapse,
-  collapse: collapse_store,
+  expand_session: expandRunningSession,
+  promote_on_collapse: promoteRunningOnCollapse,
+  collapse: collapseRunning,
   stop_session,
   destroy_session,
 } = useRunningStore();
 
+// 所有可收纳的 Island 共用同一 Dock、面板和形变状态机；负 id 是下载任务命名空间。
+interface DownloadSession { id: number; notification: NotificationItem; lastActive: number }
+type IslandSession = RunningSession | DownloadSession;
+function isDownload(s: IslandSession): s is DownloadSession { return 'notification' in s; }
+const { islands, pushNotification, dismissIsland, handleDownloadProgress,
+  handleJdkProgress, finishJdkDownload } = useNotificationStore();
+const expandedId = ref<number | null>(null);
+const downloadActivity = reactive<Record<number, number>>({});
+const taskIslands = computed(() => islands.value.filter(n => n.download || n.jdk));
+const notices = computed(() => islands.value.filter(n => !n.download && !n.jdk));
+const sessions = computed<IslandSession[]>(() => [
+  ...runningSessions.value,
+  ...taskIslands.value.map(notification => ({ id: -notification.id, notification,
+    lastActive: downloadActivity[notification.id] ?? notification.timestamp })),
+].sort((a, b) => b.lastActive - a.lastActive));
+function promote_session(id: number) {
+  if (id < 0) downloadActivity[-id] = Date.now();
+  else promoteRunningSession(id);
+}
+function promote_on_collapse(id: number) {
+  if (id < 0) promote_session(id);
+  else promoteRunningOnCollapse(id);
+  expandedId.value = null;
+}
+function collapse_store() { expandedId.value = null; collapseRunning(); }
+function expand_session(id: number) {
+  if (id >= 0) expandRunningSession(id);
+  expandedId.value = id;
+}
+watch(runningExpandedId, id => { if (id != null) expandedId.value = id; });
+watch(() => taskIslands.value.map(n => n.id), (ids, previous = []) => {
+  const added = ids.filter(id => !previous.includes(id));
+  if (added.length) expandedId.value = -added[added.length - 1]!;
+  for (const key of Object.keys(downloadActivity)) {
+    if (!ids.includes(Number(key))) delete downloadActivity[Number(key)];
+  }
+});
+
 // ---- 几何常量（与样式保持一致） ----
-const PANEL_MARGIN = 14;
-const DOCK_BOTTOM = 18;
-const FAB_H = 56;
-const PANEL_INSET_BOTTOM = DOCK_BOTTOM + FAB_H + 16;
-const PANEL_RADIUS = 28;
-const TOAST_MAX_W = 360;
+const noticeDockEl = ref<HTMLElement | null>(null);
+const noticeHeight = ref(0);
+const noticeOffset = computed(() => notices.value.length ? noticeHeight.value + 12 : 0);
 
 const OPEN_MS = 420;
 const CLOSE_MS = 380;
@@ -83,6 +130,12 @@ const vp = reactive({ w: window.innerWidth, h: window.innerHeight });
 const phase = ref<Phase>("closed");
 /** 由面板代表（脱离 / 占位）的会话 id */
 const panelId = ref<number | null>(null);
+/** 全屏只属于当前展开面板，切换任务或收纳后恢复默认尺寸。 */
+const fullscreenId = ref<number | null>(null);
+const isFullscreen = computed(() => panelId.value != null && fullscreenId.value === panelId.value);
+watch(panelId, id => {
+  if (fullscreenId.value !== id) fullscreenId.value = null;
+});
 /** 面板当前展示的会话 id（切换时晚于 panelId 更新） */
 const contentId = ref<number | null>(null);
 /** 以「空白占位」留在 Dock 中的会话 id（展开/切换进行中） */
@@ -144,19 +197,41 @@ function pillRoleOf(id: number): PillRole {
 
 const reduced = () => prefersReducedMotion();
 
+// 横向 Dock 不换行；新通知出现时滚动至末尾，避免被已有通知挡在视口外。
+watch(() => notices.value.map(n => n.id), async (ids, previous) => {
+  if (!ids.some(id => !previous.includes(id))) return;
+  await nextTick();
+  const dock = noticeDockEl.value?.querySelector<HTMLElement>('.notice-dock');
+  dock?.scrollTo({ left: dock.scrollWidth, behavior: reduced() ? 'auto' : 'smooth' });
+});
+
 function sessionById(id: number) {
   return sessions.value.find((s) => s.id === id);
 }
 
-function panelGeom(): IslandGeom {
-  return {
-    left: PANEL_MARGIN,
-    top: PANEL_MARGIN,
-    width: Math.max(320, vp.w - PANEL_MARGIN * 2),
-    height: Math.max(260, vp.h - PANEL_MARGIN - PANEL_INSET_BOTTOM),
-    radius: PANEL_RADIUS,
-  };
+function panelGeom(id = contentId.value): IslandGeom {
+  return islandPanelGeom(vp.w, vp.h, noticeOffset.value, id != null && fullscreenId.value === id);
 }
+
+function toggleFullscreen() {
+  if (phase.value !== 'open' || panelId.value == null) return;
+  fullscreenId.value = isFullscreen.value ? null : panelId.value;
+}
+
+let layoutAnim: Animation | null = null;
+function refreshPanelLayout() {
+  if (phase.value !== 'open' || !panelEl.value) return;
+  const el = panelEl.value;
+  const from = geomOfEl(el, PANEL_RADIUS);
+  const target = panelGeom();
+  layoutAnim?.cancel();
+  syncContentSize(target);
+  applyGeom(el, target);
+  if (from && !reduced()) layoutAnim = el.animate(geomKeyframes(from, target), {
+    duration: 260, easing: EASE_STANDARD,
+  });
+}
+watch([noticeOffset, phase, fullscreenId], () => nextTick(refreshPanelLayout));
 
 /**
  * 把内容区锁定到面板终态尺寸（幂等）。
@@ -202,6 +277,8 @@ function captureHandoff(id: number, ignoreTransform = false): Handoff | null {
 }
 
 function cancelAnims() {
+  layoutAnim?.cancel();
+  layoutAnim = null;
   panelAnim?.cancel();
   panelAnim = null;
   innerAnim?.cancel();
@@ -468,7 +545,7 @@ function enqueueOp(fn: () => Promise<void>): void {
 let opEpoch = 0;
 
 // ---- 展开：胶囊本体生长为守护进程面板 ----
-async function playOpen(s: RunningSession, handoff: Handoff | null) {
+async function playOpen(s: IslandSession, handoff: Handoff | null) {
   const epoch = ++opEpoch;
   phase.value = "opening";
   panelId.value = s.id;
@@ -591,7 +668,7 @@ async function playOpen(s: RunningSession, handoff: Handoff | null) {
 }
 
 // ---- 切换：被点胶囊展开 ∥ 原守护进程收缩成置顶大胶囊（两段并行） ----
-async function playSwitch(s: RunningSession, handoff: Handoff | null) {
+async function playSwitch(s: IslandSession, handoff: Handoff | null) {
   const p = panelEl.value;
   const inner = innerEl.value;
   const oldId = panelId.value;
@@ -601,7 +678,7 @@ async function playSwitch(s: RunningSession, handoff: Handoff | null) {
   phase.value = "switching";
 
   // 1) 先把当前面板（=旧守护进程）克隆成幽灵层：几何 / 颜色与面板一致
-  const final = panelGeom();
+  const final = panelGeom(s.id);
   const from = geomOfEl(p, PANEL_RADIUS) ?? final;
   const fromColor = getComputedStyle(p).backgroundColor;
   const fromInnerOpacity = inner.style.opacity || "1";
@@ -857,7 +934,7 @@ function queueCollapse() {
 }
 
 // ---- 交互入口 ----
-function onPillSelect(s: RunningSession) {
+function onPillSelect(s: IslandSession) {
   // 形变过程中不接受新指令，保证状态机不被并发打断
   if (
     phase.value === "opening" ||
@@ -876,13 +953,14 @@ function onPillSelect(s: RunningSession) {
 
 function onStop() {
   const s = contentSession.value;
-  if (s) stop_session(s.id);
+  if (s && !isDownload(s)) stop_session(s.id);
 }
 
 function onDestroy() {
   const s = contentSession.value;
   if (!s) return;
-  destroy_session(s.id);
+  if (isDownload(s)) dismissIsland(s.notification.id);
+  else destroy_session(s.id);
   resetInstant();
 }
 
@@ -924,77 +1002,59 @@ watch(
   },
 );
 
-// ---- Toast 避让：Dock 可见时始终按实际矩形计算 ----
-function updateDockClearance() {
-  const el = dockMeasEl.value;
-  if (!el || sessions.value.length === 0) {
-    dockClearance.value = 0;
-    return;
-  }
-  const rect = el.getBoundingClientRect();
-  const toastLeft = vp.w - 16 - Math.min(TOAST_MAX_W, vp.w - 32);
-  dockClearance.value =
-    rect.right > toastLeft ? Math.max(16, vp.h - rect.top + 8) : 0;
-}
-
 function onResize() {
   vp.w = window.innerWidth;
   vp.h = window.innerHeight;
   releaseDockWidth(); // 冻结的旧宽度在尺寸变化后已无意义
-  updateDockClearance();
-  // 内容区尺寸恒定，窗口尺寸一变必须同步，否则内容会被裁掉或露出空白
-  syncContentSize();
-  if (phase.value === "open" && panelEl.value) {
-    applyGeom(panelEl.value, panelGeom());
-  }
+  refreshPanelLayout();
 }
 
 function onKey(e: KeyboardEvent) {
-  if (e.key === "Escape" && phase.value === "open") queueCollapse();
+  if (e.key !== 'Escape' || phase.value !== 'open') return;
+  if (isFullscreen.value) toggleFullscreen();
+  else queueCollapse();
 }
 
-let dockResizeObs: ResizeObserver | null = null;
-
-function attachDockObserver() {
-  if (!dockMeasEl.value) return;
-  dockResizeObs?.disconnect();
-  dockResizeObs = new ResizeObserver(() => updateDockClearance());
-  dockResizeObs.observe(dockMeasEl.value);
+let noticeObserver: ResizeObserver | null = null;
+let notificationDisposed = false;
+const notificationUnlisteners: UnlistenFn[] = [];
+async function subscribeNotifications() {
+  // 逐个保存退订函数，组件在订阅完成前卸载时也不会泄漏事件监听。
+  const results = await Promise.allSettled([
+    listen<NotificationPayload>('toast', e => pushNotification(e.payload)),
+    listen<DownloadProgressPayload>('minecraft-download-progress', e => handleDownloadProgress(e.payload)),
+    listen<JdkProgressPayload>('jdk-download-progress', e => handleJdkProgress(e.payload)),
+    listen<JdkFinishedPayload>('jdk-download-finished', e => finishJdkDownload(e.payload)),
+  ]);
+  for (const result of results) {
+    if (result.status === 'fulfilled') {
+      if (notificationDisposed) result.value();
+      else notificationUnlisteners.push(result.value);
+    } else console.error('订阅通知事件失败:', result.reason);
+  }
 }
-
-watch(dockMeasEl, () => {
-  nextTick(() => {
-    attachDockObserver();
-    updateDockClearance();
-  });
-});
-
-watch(
-  () => sessions.value.length,
-  () => {
-    nextTick(() => {
-      updateDockClearance();
-      attachDockObserver();
-    });
-  },
-);
-
 onMounted(async () => {
+  void subscribeNotifications();
+  noticeObserver = new ResizeObserver(() => {
+    noticeHeight.value = noticeDockEl.value?.getBoundingClientRect().height ?? 0;
+  });
+  if (noticeDockEl.value) noticeObserver.observe(noticeDockEl.value);
+  if (runningExpandedId.value != null) expandedId.value = runningExpandedId.value;
+  else if (taskIslands.value.length) expandedId.value = -taskIslands.value[taskIslands.value.length - 1]!.id;
   window.addEventListener("resize", onResize);
   window.addEventListener("keydown", onKey);
   await init_session_events().catch((e) =>
     console.error("订阅会话事件失败:", e),
   );
-  nextTick(() => {
-    attachDockObserver();
-    updateDockClearance();
-  });
 });
 
 onBeforeUnmount(() => {
+  notificationDisposed = true;
+  notificationUnlisteners.splice(0).forEach(unlisten => unlisten());
+  noticeObserver?.disconnect();
+  layoutAnim?.cancel();
   window.removeEventListener("resize", onResize);
   window.removeEventListener("keydown", onKey);
-  dockResizeObs?.disconnect();
   cancelAnims();
   clearGhost();
   releaseDockWidth();
@@ -1005,6 +1065,16 @@ onBeforeUnmount(() => {
 
 <template>
   <div>
+    <!-- 即时通知是仅展开的 Island，销毁后仅保留通知页记录。 -->
+    <div ref="noticeDockEl" class="notice-region" aria-live="polite" aria-relevant="additions">
+      <transition-group name="notice" tag="div" class="notice-dock">
+        <section v-for="n in notices" :key="n.id" class="notice-island" :data-notice-id="n.id" :class="`level-${n.level}`" :role="n.level === 'error' ? 'alert' : 'status'">
+          <component :is="'mdui-icon-' + notificationIcon(n.level)" class="notice-icon" />
+          <div class="notice-copy"><p class="notice-title">{{ n.title }}</p><p v-if="n.message" class="notice-message">{{ n.message }}</p></div>
+          <mdui-button-icon aria-label="关闭通知" @click="dismissIsland(n.id)"><mdui-icon-close /></mdui-button-icon>
+        </section>
+      </transition-group>
+    </div>
     <!-- 遮罩：点击外部收起 -->
     <div
       v-if="active"
@@ -1021,13 +1091,28 @@ onBeforeUnmount(() => {
       @click.stop
     >
       <div ref="innerEl" class="island-content">
-        <RunningDaemonPanel
+        <button
+          type="button"
+          class="island-size-handle"
+          :class="{ 'is-fullscreen': isFullscreen }"
+          :aria-label="isFullscreen ? '恢复悬浮窗口' : '扩大为全屏'"
+          :aria-pressed="isFullscreen"
+          :title="isFullscreen ? '点击恢复悬浮窗口' : '点击扩大为全屏'"
+          :disabled="phase !== 'open'"
+          @click="toggleFullscreen"
+        ><span aria-hidden="true"></span></button>
+        <div class="island-panel-body">
+        <DownloadIslandPanel v-if="isDownload(contentSession)"
+          :notification="contentSession.notification"
+          @collapse="queueCollapse" @dismiss="onDestroy" />
+        <RunningDaemonPanel v-else
           :session="contentSession"
           :logs="logs"
           @collapse="queueCollapse"
           @stop="onStop"
           @destroy="onDestroy"
         />
+        </div>
       </div>
     </section>
 
@@ -1050,7 +1135,8 @@ onBeforeUnmount(() => {
           <RunningPill
             v-for="s in dockList"
             :key="s.id"
-            :session="s"
+            :session="isDownload(s) ? undefined : s"
+            :notification="isDownload(s) ? s.notification : undefined"
             :extended="s.id === topId"
             :role="pillRoleOf(s.id)"
             :hold-width="s.id === holdId ? holdWidth : null"
@@ -1110,6 +1196,38 @@ onBeforeUnmount(() => {
   pointer-events: none;
   will-change: left, top, width, height, border-radius;
 }
+
+/* 横杆保留足够点击区域，视觉上仅显示一条半透明细线。 */
+.island-size-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  flex-shrink: 0;
+  width: 112px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 14px;
+  background: transparent;
+  cursor: pointer;
+}
+.island-size-handle span {
+  width: 48px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(var(--mdui-color-on-surface), 0.28);
+  transition: width 180ms ease, background-color 180ms ease;
+}
+.island-size-handle:hover span,
+.island-size-handle:focus-visible span {
+  width: 64px;
+  background: rgba(var(--mdui-color-on-surface), 0.48);
+}
+.island-size-handle:focus-visible { outline: 2px solid rgb(var(--mdui-color-primary)); }
+.island-size-handle:disabled { cursor: default; }
+.island-panel-body { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.island-panel-body > * { flex: 1; min-height: 0; }
 
 /* Dock 胶囊群 */
 .run-dock {
@@ -1185,4 +1303,57 @@ onBeforeUnmount(() => {
 .dock-leave-active {
   position: absolute;
 }
+
+.notice-region {
+  position: fixed;
+  bottom: v-bind("ISLAND_PANEL_BOTTOM + 'px'");
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  z-index: 2700;
+  pointer-events: none;
+}
+.notice-dock {
+  display: flex;
+  flex-flow: row nowrap;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  max-width: calc(100vw - 32px);
+  padding: 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  scrollbar-width: thin;
+  pointer-events: auto;
+  border-radius: 22px;
+}
+.notice-island {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 0 0 min(360px, calc(100vw - 40px));
+  width: min(360px, calc(100vw - 40px));
+  height: 96px;
+  padding: 12px 8px 12px 16px;
+  box-sizing: border-box;
+  scroll-snap-align: end;
+  border-radius: 22px;
+  color: rgb(var(--mdui-color-on-surface));
+  background: rgb(var(--mdui-color-surface-container-high));
+  box-shadow: var(--mdui-elevation-level3);
+}
+.notice-icon { flex-shrink: 0; font-size: 24px; margin-top: 2px; color: rgb(var(--mdui-color-primary)); }
+.level-error .notice-icon { color: rgb(var(--mdui-color-error)); }
+.level-warning .notice-icon { color: rgb(var(--mdui-color-tertiary)); }
+.notice-copy { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.notice-title { margin: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.notice-message { margin: 2px 0 0; font-size: 14px; color: rgb(var(--mdui-color-on-surface-variant)); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.notice-move { transition: transform 260ms ease; }
+.notice-enter-active, .notice-leave-active { transition: opacity 220ms ease, transform 260ms ease; }
+.notice-enter-from { opacity: 0; transform: translateY(12px); }
+.notice-leave-to { opacity: 0; transform: translateY(8px); }
+@media (prefers-reduced-motion: reduce) { .notice-enter-active, .notice-leave-active, .notice-move, .dock-enter-active, .dock-leave-active, .dock-move { transition: none; } }
 </style>

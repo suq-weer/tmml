@@ -28,11 +28,11 @@ import {
   resolve_content_dependencies,
 } from "../../libs/content";
 import { single_version_to_query } from "../../libs/install_wizard";
-import { useToastStore } from "../../libs/toast";
+import { useNotificationStore } from "../../libs/notifications";
 
 const route = useRoute();
 const router = useRouter();
-const { pushToast } = useToastStore();
+const { pushNotification } = useNotificationStore();
 
 const context = computed(() => addon_context_from_query(route.query));
 const is_modpack = computed(() => context.value?.kind === "modpack");
@@ -66,7 +66,7 @@ async function load_instance(): Promise<void> {
     const list = await list_instances_detailed();
     instance.value = list.find((item) => item.id === instance_id.value) ?? null;
     if (!instance.value) {
-      pushToast({
+      pushNotification({
         level: "warning",
         title: "目标实例不存在",
         message: "请返回上一步重新选择目标实例",
@@ -204,7 +204,7 @@ async function before_next(): Promise<boolean> {
 
   if (is_modpack.value) {
     if (!modpack_loader.value) {
-      pushToast({
+      pushNotification({
         level: "warning",
         title: "暂不支持该整合包",
         message: `该整合包使用的加载器（${version.loaders.join("、") || "未知"}）不受支持，仅支持 Fabric / NeoForge`,
@@ -213,7 +213,7 @@ async function before_next(): Promise<boolean> {
     }
     const mc_version = version.gameVersions[0] ?? "";
     if (!mc_version) {
-      pushToast({ level: "warning", title: "整合包缺少游戏版本信息" });
+      pushNotification({ level: "warning", title: "整合包缺少游戏版本信息" });
       return false;
     }
     // 进入实例创建向导：预填整合包的基线版本与加载器（在 Env 步锁定）
@@ -240,7 +240,7 @@ async function before_next(): Promise<boolean> {
   }
 
   if (selected_files.value.length === 0) {
-    pushToast({ level: "warning", title: "请至少选择一个要安装的文件" });
+    pushNotification({ level: "warning", title: "请至少选择一个要安装的文件" });
     return false;
   }
   router.push({

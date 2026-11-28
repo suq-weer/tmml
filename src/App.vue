@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { RouterView, useRouter } from "vue-router";
 import { computed, onMounted, ref, watch } from "vue";
-import ToastHost from "./components/ToastHost.vue";
-import RunningIslandHost from "./components/RunningIslandHost.vue";
-import { useToastStore } from "./libs/toast";
+import { useWidgetDrag } from "./libs/widget_drag";
+import WidgetDragHost from "./components/home/WidgetDragHost.vue";
+import IslandHost from "./components/IslandHost.vue";
+import { useNotificationStore } from "./libs/notifications";
 import {
   get_instance_icon,
   get_profile_avatar,
@@ -35,7 +36,8 @@ import "@mdui/icons/filter-none.js";
 import "@mdui/icons/close.js";
 
 const router = useRouter();
-const { notifications, pushToast } = useToastStore();
+const { drag: widgetDrag } = useWidgetDrag();
+const { notifications, pushNotification } = useNotificationStore();
 const { current, lastLaunched, profiles, refresh } = useProfileStore();
 
 const unread_count = computed(() => notifications.value.length);
@@ -63,7 +65,7 @@ async function update_avatar() {
     avatar_src.value = data ?? MCIcon;
   } catch (e) {
     console.error("获取皮肤头像失败", e);
-    pushToast({
+    pushNotification({
       level: "error",
       title: "获取玩家 " + name + " 的皮肤头像失败",
     });
@@ -78,10 +80,10 @@ function push(route: string) {
 function relaunch_last() {
   const last = lastLaunched.value;
   if (!last) {
-    pushToast({
+    pushNotification({
       level: "warning",
       title: "最近没有运行任何实例，请先在实例列表启动一个",
-      message: "注意：此 Toast 出现可能是一个未预料的现象",
+      message: "注意：此通知出现可能是一个未预料的现象",
     });
     return;
   }
@@ -93,7 +95,7 @@ function relaunch_last() {
     icon: instance_icon_src.value,
   }).catch((e) => {
     console.error("继续启动失败:", e);
-    pushToast({ level: "error", title: "启动失败", message: String(e) });
+    pushNotification({ level: "error", title: "启动失败", message: String(e) });
   });
 }
 
@@ -159,7 +161,7 @@ onMounted(async () => {
               </mdui-button>
               <mdui-button
                 @click="
-                  pushToast({ level: 'info', title: '皮肤更换功能敬请期待~' })
+                  pushNotification({ level: 'info', title: '皮肤更换功能敬请期待~' })
                 "
                 variant="elevated"
               >
@@ -231,7 +233,7 @@ onMounted(async () => {
     <mdui-layout-main class="main-page">
       <div class="route">
         <RouterView v-slot="{ Component, route: viewRoute }">
-          <Transition :name="transitionName">
+          <Transition :name="transitionName" :css="!widgetDrag?.active">
             <component
               :is="Component"
               :key="viewRoute.matched[0]?.path ?? viewRoute.path"
@@ -241,8 +243,8 @@ onMounted(async () => {
       </div>
     </mdui-layout-main>
   </mdui-layout>
-  <ToastHost />
-  <RunningIslandHost />
+  <IslandHost />
+  <WidgetDragHost />
 </template>
 
 <style lang="css">

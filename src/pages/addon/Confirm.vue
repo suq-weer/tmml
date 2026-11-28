@@ -20,10 +20,10 @@ import {
   install_content,
   list_instances_detailed,
 } from "../../libs/content";
-import { register_retry, useToastStore } from "../../libs/toast";
+import { register_retry, useNotificationStore } from "../../libs/notifications";
 
 const route = useRoute();
-const { pushToast } = useToastStore();
+const { pushNotification } = useNotificationStore();
 
 const context = computed(() => addon_context_from_query(route.query));
 const kind_label = computed(() =>
@@ -94,7 +94,7 @@ async function submit_install(): Promise<void> {
 /** 提交安装任务；返回 true 放行到「任务已提交」页 */
 async function start(): Promise<boolean> {
   if (!ready.value || !context.value) {
-    pushToast({
+    pushNotification({
       level: "warning",
       title: "安装信息不完整",
       message: "请返回上一步重新选择版本与文件",
@@ -105,7 +105,7 @@ async function start(): Promise<boolean> {
   try {
     await submit_install();
   } catch (e) {
-    pushToast({
+    pushNotification({
       level: "error",
       title: "提交安装任务失败",
       message: String(e),

@@ -579,6 +579,20 @@ async fn update_instance(
     instance::update(&instance_id, name, config, &defaults).map_err(|e| e.to_string())
 }
 
+/// 永久删除实例及其独立游戏目录。
+#[tauri::command]
+async fn delete_instance(instance_id: String) -> Result<(), String> {
+    let downloads = DOWNLOAD_CANCELS.lock().await;
+    if downloads.contains_key(&instance_id) {
+        return Err("实例正在安装，请等待安装结束或取消安装后再删除".to_string());
+    }
+    let _guard = instance::LIFECYCLE_LOCK.lock().map_err(|e| e.to_string())?;
+    if launcher::has_active_instance(&instance_id) {
+        return Err("请先停止此实例的游戏会话，再删除实例".to_string());
+    }
+    instance::delete(&instance_id).map_err(|e| e.to_string())
+}
+
 /// 列出全部游戏档案
 #[tauri::command]
 async fn list_game_profiles() -> Result<Vec<profile::GameProfile>, String> {
@@ -850,6 +864,7 @@ pub fn run() {
             list_instances_detailed,
             get_instance,
             update_instance,
+            delete_instance,
             search_content,
             list_content_versions,
             get_content_version,

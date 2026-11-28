@@ -5,10 +5,10 @@ import {
   APPEARANCE_SCHEMA,
   useGlobalConfigStore,
 } from "../../libs/global_config";
-import { useToastStore } from "../../libs/toast";
+import { useNotificationStore } from "../../libs/notifications";
 
 const { values, loaded, revision, update } = useGlobalConfigStore();
-const { pushToast } = useToastStore();
+const { pushNotification } = useNotificationStore();
 
 /**
  * 拦截表单更新：手动挑选颜色意味着放弃跟随系统，因此本次一并把「跟随系统强调色」
@@ -23,7 +23,7 @@ function on_update(next: Record<string, unknown>): void {
     next_accent.length > 0 &&
     next_accent !== current.accentColor
   ) {
-    pushToast({
+    pushNotification({
       level: "info",
       title: "已关闭「跟随系统强调色」",
       message: "手动选择的颜色将被保留，不再被系统强调色覆盖",

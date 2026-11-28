@@ -1,8 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { reactive, ref } from 'vue';
-import { useToastStore } from './toast';
-const { pushToast } = useToastStore();
+import { useNotificationStore } from './notifications';
+const { pushNotification } = useNotificationStore();
 
 export interface RunningInstance {
     id: string;
@@ -66,8 +66,6 @@ let next_session_id = 1;
 
 const sessions = ref<RunningSession[]>([]);
 const expandedId = ref<number | null>(null);
-/** Toast 避让所需的新 bottom 值（px）；0 表示不需要避让 */
-const dockClearance = ref(0);
 /** 每个会话的日志行（独立于会话是否已注册，事件先到会先缓冲） */
 const logsBySid = reactive<Record<number, IslandLogLine[]>>({});
 /** 最近一次状态（会话尚未创建时先记录，创建时补挂） */
@@ -104,7 +102,7 @@ export function launch_instance(instance: RunningInstance, sessionId?: number): 
     if (!logsBySid[id]) logsBySid[id] = [];
     sessions.value = [session, ...sessions.value];
     expandedId.value = id;
-    pushToast({ level: 'info', title: '正在启动 '+instance.name})
+    pushNotification({ level: 'info', title: '正在启动 '+instance.name})
     return session;
 }
 
@@ -123,7 +121,7 @@ export async function stop_session(id: number) {
         await invoke('stop_minecraft_session', { sessionId: id });
     } catch (e) {
         console.error('停止会话失败:', e);
-        pushToast({ level: 'error', title: '停止实例 '+id+' 失败', message: (e as string).slice(0, 20) });
+        pushNotification({ level: 'error', title: '停止实例 '+id+' 失败', message: (e as string).slice(0, 20) });
     }
 }
 
@@ -301,7 +299,6 @@ export function useRunningStore() {
     return {
         sessions,
         expandedId,
-        dockClearance,
         logsBySid,
         latestState,
         launch_instance,

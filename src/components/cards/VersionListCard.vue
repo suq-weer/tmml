@@ -4,11 +4,11 @@ import { SingleVersion } from "../../libs/mc_version.ts";
 import { onMounted, ref, watch } from "vue";
 import { fetch_mc_version_paged } from "../../libs/query_backend.ts";
 import { useRefreshToken } from "../../libs/refresh.ts";
-import { useToastStore } from "../../libs/toast.ts";
+import { useNotificationStore } from "../../libs/notifications.ts";
 import { VersionMode } from "../../libs/mc_version.ts";
 import "@mdui/icons/keyboard-arrow-down.js";
 
-const { pushToast } = useToastStore();
+const { pushNotification } = useNotificationStore();
 const PAGE_SIZE = 20;
 
 const props = defineProps<{
@@ -48,7 +48,7 @@ async function loadPage(force = false) {
   loading.value = false;
   if (!data) {
     errorMsg.value = "加载失败，请稍后重试";
-    pushToast({ level: "error", title: errorMsg.value });
+    pushNotification({ level: "error", title: errorMsg.value });
     return;
   }
   versions.value.push(...data.versions);

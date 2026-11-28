@@ -10,14 +10,14 @@ import {
   download_jdk,
   list_local_javas,
 } from "../../libs/jdk";
-import { useToastStore } from "../../libs/toast";
+import { useNotificationStore } from "../../libs/notifications";
 import "@mdui/icons/coffee.js";
 import "@mdui/icons/refresh.js";
 import "@mdui/icons/delete.js";
 import "@mdui/icons/download-for-offline.js";
 
 const { values, loaded, revision, update } = useGlobalConfigStore();
-const { pushToast } = useToastStore();
+const { pushNotification } = useNotificationStore();
 
 const javas = ref<JavaInstallation[]>([]);
 const scanning = ref(false);
@@ -53,7 +53,7 @@ function refresh_list(): void {
     })
     .catch((e) => {
       console.error("扫描本地 Java 失败:", e);
-      pushToast({
+      pushNotification({
         level: "error",
         title: "扫描本地 Java 失败",
         message: String(e),
@@ -91,7 +91,7 @@ function on_major_change(e: Event): void {
 function remove_entry(entry: JavaInstallation): void {
   delete_managed_jdk(entry.path)
     .then(() => {
-      pushToast({
+      pushNotification({
         level: "success",
         title: "已删除运行时",
         message: entry.home || entry.path,
@@ -100,7 +100,7 @@ function remove_entry(entry: JavaInstallation): void {
     })
     .catch((e) => {
       console.error("删除运行时失败:", e);
-      pushToast({
+      pushNotification({
         level: "error",
         title: "删除运行时失败",
         message: String(e),

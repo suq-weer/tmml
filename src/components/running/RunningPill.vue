@@ -1,5 +1,8 @@
 <script lang="ts" setup>
 import { computed } from "vue";
+import DownloadIcon from "../../assets/download_island.svg";
+import { notificationSummary } from "../../libs/notification_presentation";
+import type { NotificationItem } from "../../libs/notifications";
 import MCIcon from "../../assets/mc_icon.png";
 import {
   pill_dot_class,
@@ -20,7 +23,8 @@ import {
  * 两者都保留布局，角色恢复为 normal 时内容会淡入回来（见下方 .is-hold / .is-land 注释）。
  */
 const props = defineProps<{
-  session: RunningSession;
+  session?: RunningSession;
+  notification?: NotificationItem;
   extended: boolean;
   role?: PillRole;
   /** role="hold" 时锁定的占位宽度（px） */
@@ -31,9 +35,13 @@ const role = computed(() => props.role ?? "normal");
 
 const emit = defineEmits<{ (e: "select"): void }>();
 
-const icon = computed(() => props.session.instance.icon || MCIcon);
-const label = computed(() => status_text(props.session.status));
-const dotClass = computed(() => pill_dot_class(props.session.status));
+const icon = computed(() => props.notification ? DownloadIcon : props.session?.instance.icon || MCIcon);
+const name = computed(() => props.notification?.title ?? props.session?.instance.name ?? '');
+const entryId = computed(() => props.notification ? -props.notification.id : props.session?.id);
+const label = computed(() => props.notification ? notificationSummary(props.notification) : status_text(props.session!.status));
+const dotClass = computed(() => props.notification
+  ? (props.notification.level === 'error' ? 'dot-error' : 'dot-running')
+  : pill_dot_class(props.session!.status));
 </script>
 
 <template>
@@ -41,25 +49,26 @@ const dotClass = computed(() => pill_dot_class(props.session.status));
     type="button"
     class="run-pill"
     :class="{
-      'is-extended': extended,
+      'is-extended': extended || !!notification,
+      'is-download': !!notification,
       'is-hold': role === 'hold',
       'is-land': role === 'land',
     }"
     :style="
       role === 'hold' && holdWidth != null ? { width: `${holdWidth}px` } : undefined
     "
-    :data-sid="session.id"
-    :title="session.instance.name"
+    :data-sid="entryId"
+    :title="name + (notification ? `：${label}` : '')"
     :aria-hidden="role === 'normal' ? undefined : 'true'"
     :tabindex="role === 'normal' ? undefined : -1"
     @click="emit('select')"
   >
     <img class="pill-icon" :src="icon" alt="" />
     <span class="pill-label">
-      <span class="pill-name">{{ session.instance.name }}</span>
+      <span class="pill-name">{{ name }}</span>
       <span class="pill-status">
         <span class="pill-dot" :class="dotClass"></span>
-        {{ label }}
+        <span class="pill-description">{{ label }}</span><span v-if="notification" class="pill-short">{{ notification.download?.finished || notification.jdk?.finished ? '下载已结束' : '正在下载' }}</span>
       </span>
     </span>
   </button>
@@ -249,5 +258,22 @@ const dotClass = computed(() => pill_dot_class(props.session.status));
   50% {
     opacity: 0.25;
   }
+}
+
+.is-download .pill-label { max-width: min(420px, 42vw); }
+.is-download .pill-status { flex-shrink: 1; overflow: hidden; }
+.is-download .pill-name { display: none; }
+.pill-description { overflow: hidden; text-overflow: ellipsis; }
+.pill-short { display: none; }
+.is-download .pill-status { min-width: 0; }
+@media (max-width: 640px) {
+  .is-download .pill-description { display: none; }
+  .is-download .pill-short { display: inline; }
+  .is-download .pill-label { max-width: 100px; }
+}
+@media (max-width: 380px) {
+  .run-pill.is-download { padding: 0; }
+  .run-pill.is-download .pill-icon { margin: 0 16px; }
+  .run-pill.is-download .pill-label { max-width: 0; margin: 0; opacity: 0; }
 }
 </style>

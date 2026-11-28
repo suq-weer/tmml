@@ -18,11 +18,11 @@ import {
 } from "../../libs/loader";
 import { get_loader_choice, set_loader_choice } from "../../libs/loader_choice";
 import { neo_forge_supported } from "../../libs/mc_version";
-import { useToastStore } from "../../libs/toast";
+import { useNotificationStore } from "../../libs/notifications";
 
 const route = useRoute();
 const router = useRouter();
-const { pushToast } = useToastStore();
+const { pushNotification } = useNotificationStore();
 
 const LOADER_KEY = "loader";
 
@@ -161,7 +161,7 @@ onMounted(() => {
 function toggleLoader(id: LoaderId): void {
   // 整合包已锁定加载器：不允许在向导中改动
   if (modpack.value) {
-    pushToast({
+    pushNotification({
       level: "info",
       title: "整合包已锁定加载器",
       message: `当前整合包要求使用 ${modpack.value.loader}，无法在此更改`,
@@ -173,7 +173,7 @@ function toggleLoader(id: LoaderId): void {
   const staleSelected =
     selectedKind.value === id && loader.value === null && disabled;
   if (disabled && !staleSelected) {
-    pushToast({
+    pushNotification({
       level: "warning",
       title: "当前版本不支持该加载器",
       message: `${SUPPORTED_LOADERS.find((l) => l.id === id)?.name} 需要 Minecraft 1.20.1 及以上的正式版`,

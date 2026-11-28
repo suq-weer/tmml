@@ -1,9 +1,9 @@
 <script lang="ts" setup>
 import { computed } from 'vue';
-import { JdkToastState, ToastLevel } from '../libs/toast';
+import { JdkNotificationState, NotificationLevel } from '../libs/notifications';
 
 const props = withDefaults(
-    defineProps<{ state: JdkToastState; level?: ToastLevel }>(),
+    defineProps<{ state: JdkNotificationState; level?: NotificationLevel }>(),
     { level: 'info' }
 );
 

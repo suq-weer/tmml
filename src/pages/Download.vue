@@ -5,7 +5,7 @@ import { leaveCurrentSection } from "../libs/navigation";
 import RouteTransitionView from "../components/RouteTransitionView.vue";
 import { refresh_minecraft_versions } from "../libs/query_backend";
 import { bump_refresh } from "../libs/refresh";
-import { useToastStore } from "../libs/toast";
+import { useNotificationStore } from "../libs/notifications";
 import "@mdui/icons/gamepad.js";
 import "@mdui/icons/backpack.js";
 import "@mdui/icons/pie-chart-outline.js";
@@ -16,7 +16,7 @@ import "@mdui/icons/refresh.js";
 
 const route = useRoute();
 const router = useRouter();
-const { pushToast } = useToastStore();
+const { pushNotification } = useNotificationStore();
 
 const refreshing = ref(false);
 
@@ -35,7 +35,7 @@ async function refresh_all(): Promise<void> {
   } catch (e) {
     manifest_ok = false;
     console.error("刷新版本清单失败:", e);
-    pushToast({
+    pushNotification({
       level: "warning",
       title: "版本清单刷新失败",
       message: `${String(e)}；其它内容仍会尝试重新获取`,
@@ -44,7 +44,7 @@ async function refresh_all(): Promise<void> {
   bump_refresh();
   refreshing.value = false;
   if (manifest_ok) {
-    pushToast({ level: "success", title: "已刷新所有分区的内容" });
+    pushNotification({ level: "success", title: "已刷新所有分区的内容" });
   }
 }
 

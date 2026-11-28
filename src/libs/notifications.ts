@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { ref } from 'vue';
 
-export type ToastLevel = 'info' | 'success' | 'warning' | 'error';
+export type NotificationLevel = 'info' | 'success' | 'warning' | 'error';
 
 export type DownloadPhase =
     | 'versionJson'
@@ -51,8 +51,8 @@ export const PHASE_LABELS: Record<DownloadPhase, string> = {
     modpackOverrides: '解压整合包资源',
 };
 
-export interface ToastPayload {
-    level: ToastLevel;
+export interface NotificationPayload {
+    level: NotificationLevel;
     title: string;
     message?: string;
     kind?: string;
@@ -85,7 +85,7 @@ export interface DownloadPhaseState {
     files: FileProgress[];
 }
 
-export interface DownloadToastState {
+export interface DownloadNotificationState {
     versionId: string;
     installId: string;
     /** 加载器类型（null 表示纯净原版），用于决定展示哪些加载器阶段 */
@@ -96,7 +96,7 @@ export interface DownloadToastState {
     contentKind: string | null;
     /** 是否为新实例应用整合包（决定是否展示整合包阶段） */
     isModpack: boolean;
-    level: ToastLevel;
+    level: NotificationLevel;
     title: string;
     message?: string;
     finished: boolean;
@@ -109,16 +109,16 @@ export interface DownloadToastState {
     phases: Record<DownloadPhase, DownloadPhaseState>;
 }
 
-export interface ToastItem extends ToastPayload {
+export interface NotificationItem extends NotificationPayload {
     id: number;
     timestamp: number;
-    download?: DownloadToastState;
+    download?: DownloadNotificationState;
     /** JDK 下载进度（与 Minecraft 下载相互独立） */
-    jdk?: JdkToastState;
+    jdk?: JdkNotificationState;
     /**
      * 该次任务失败后可用于「恢复任务」的重试动作。
      *
-     * 每次提交（含重试）都会重新登记，动作在开始事件到达时认领到本条 Toast 上，
+     * 每次提交（含重试）都会重新登记，动作在开始事件到达时认领到本条通知上，
      * 点击重试后即消费掉（避免重复点击并发起多个任务），重试产生的新条目自带新的动作。
      */
     retry?: RetryAction;
@@ -155,7 +155,7 @@ export interface DownloadProgressPayload {
 /** JDK 下载阶段：download 为下载归档，extract 为解压安装 */
 export type JdkPhase = 'download' | 'extract';
 
-export interface JdkToastState {
+export interface JdkNotificationState {
     /** 与后端取消请求共用的下载标识 */
     id: string;
     vendor: string;
@@ -198,7 +198,7 @@ export interface JdkStartMeta {
     featureVersion: number;
 }
 
-const AUTO_DISMISS_MS: Record<ToastLevel, number> = {
+const AUTO_DISMISS_MS: Record<NotificationLevel, number> = {
     info: 5000,
     success: 5000,
     warning: 5000,
@@ -209,14 +209,14 @@ const MAX_FILES_PER_PHASE = 20;
 
 let next_id = 1;
 
-const toasts = ref<ToastItem[]>([]);
-const notifications = ref<ToastItem[]>([]);
+const islands = ref<NotificationItem[]>([]);
+const notifications = ref<NotificationItem[]>([]);
 
 function empty_phase(phase: DownloadPhase): DownloadPhaseState {
     return { phase, doneFiles: 0, totalFiles: 0, finished: false, reusedFiles: 0, files: [] };
 }
 
-function create_download_state(payload: ToastPayload): DownloadToastState {
+function create_download_state(payload: NotificationPayload): DownloadNotificationState {
     const phases = {} as Record<DownloadPhase, DownloadPhaseState>;
     for (const p of ALL_PHASES) phases[p] = empty_phase(p);
     return {
@@ -245,32 +245,32 @@ function download_key(installId?: string, versionId?: string): string {
     return installId ?? versionId ?? '';
 }
 
-function item_key(item: ToastItem): string {
+function item_key(item: NotificationItem): string {
     return item.installId ?? item.download?.installId ?? item.versionId ?? '';
 }
 
 function find_active_download(installId?: string, versionId?: string) {
     const key = download_key(installId, versionId);
-    const match = (t: ToastItem) => t.kind === 'download' && item_key(t) === key && !t.download?.finished;
-    return toasts.value.find(match) ?? notifications.value.find(match);
+    const match = (t: NotificationItem) => t.kind === 'download' && item_key(t) === key && !t.download?.finished;
+    return islands.value.find(match) ?? notifications.value.find(match);
 }
 
 function find_download(installId?: string, versionId?: string) {
     const key = download_key(installId, versionId);
-    const match = (t: ToastItem) => t.kind === 'download' && item_key(t) === key;
+    const match = (t: NotificationItem) => t.kind === 'download' && item_key(t) === key;
     return find_active_download(installId, versionId)
-        ?? toasts.value.find(match)
+        ?? islands.value.find(match)
         ?? notifications.value.find(match);
 }
 
 function schedule_dismiss(id: number, ms: number) {
-    setTimeout(() => dismissToast(id), ms);
+    setTimeout(() => dismissIsland(id), ms);
 }
 
 // ---- 失败重试登记 ----
 
 interface PendingRetry {
-    matcher: (payload: ToastPayload) => boolean;
+    matcher: (payload: NotificationPayload) => boolean;
     action: RetryAction;
     expires_at: number;
 }
@@ -290,13 +290,13 @@ function prune_pending_retries(now: number): void {
  *
  * 任务的 `installId` 由后端决定（实例创建时即实例目录名），前端提交时无从得知，
  * 因此这里先用 `matcher` 认领对应的「开始」事件；认领成功后动作会挂到该次任务的
- * Toast 条目上，任务以 error 结束时前端即展示「重试」按钮。
+ * 通知条目上，任务以 error 结束时前端即展示「重试」按钮。
  *
  * 注意 `matcher` 会在每次「开始」事件上被调用，应尽量精确（版本 + 加载器 + 是否整合包，
  * 或 addon 场景下直接比对 installId），避免认领到并发任务的条目。
  */
 export function register_retry(
-    matcher: (payload: ToastPayload) => boolean,
+    matcher: (payload: NotificationPayload) => boolean,
     run: () => Promise<void>,
 ): void {
     const now = Date.now();
@@ -309,7 +309,7 @@ export function register_retry(
 }
 
 /** 为一次「开始」事件认领已登记的重试动作（一次性） */
-function claim_retry(payload: ToastPayload): RetryAction | undefined {
+function claim_retry(payload: NotificationPayload): RetryAction | undefined {
     const now = Date.now();
     prune_pending_retries(now);
     const index = pending_retries.findIndex((p) => p.matcher(payload));
@@ -318,14 +318,14 @@ function claim_retry(payload: ToastPayload): RetryAction | undefined {
 }
 
 /** 该条目当前是否应展示重试按钮 */
-export function can_retry(item: ToastItem): boolean {
+export function can_retry(item: NotificationItem): boolean {
     return !!item.retry && !!item.download?.finished && item.level === 'error';
 }
 
-function upsert_download(payload: ToastPayload) {
+function upsert_download(payload: NotificationPayload) {
     if (payload.level === 'info') {
         // 下载开始：每个下载会话都新建独立条目，避免复用历史已结束条目导致状态错乱
-        const item: ToastItem = {
+        const item: NotificationItem = {
             id: next_id++,
             level: payload.level,
             title: payload.title,
@@ -337,7 +337,7 @@ function upsert_download(payload: ToastPayload) {
             download: create_download_state(payload),
             retry: claim_retry(payload),
         };
-        toasts.value.push(item);
+        islands.value.push(item);
         notifications.value.unshift(item);
         return;
     }
@@ -359,7 +359,7 @@ function upsert_download(payload: ToastPayload) {
         return;
     }
     // 没有进行中条目（可能已在消息盒被移除，或应用重启后收到结束事件）：仅保留一条记录
-    const item: ToastItem = {
+    const item: NotificationItem = {
         id: next_id++,
         level: payload.level,
         title: payload.title,
@@ -375,19 +375,19 @@ function upsert_download(payload: ToastPayload) {
     notifications.value.unshift(item);
 }
 
-function pushToast(payload: ToastPayload) {
+function pushNotification(payload: NotificationPayload) {
     if (payload.kind === 'download') {
         upsert_download(payload);
         return;
     }
-    const item: ToastItem = {
+    const item: NotificationItem = {
         id: next_id++,
         level: payload.level,
         title: payload.title,
         message: payload.message,
         timestamp: Date.now(),
     };
-    toasts.value.push(item);
+    islands.value.push(item);
     notifications.value.unshift(item);
     schedule_dismiss(item.id, AUTO_DISMISS_MS[payload.level]);
 }
@@ -466,7 +466,7 @@ function handleDownloadProgress(p: DownloadProgressPayload) {
     flush_timer = setTimeout(flushProgress, 100);
 }
 
-function cancel_if_downloading(item: ToastItem | undefined) {
+function cancel_if_downloading(item: NotificationItem | undefined) {
     // JDK 下载：与实例下载同一套理念，仅在通知中心关闭条目时取消
     if (item?.kind === 'jdk' && item.jdk && !item.jdk.finished) {
         // 解压阶段后端不可中断，取消请求会被忽略（此时也不该提示"取消成功"）
@@ -481,16 +481,16 @@ function cancel_if_downloading(item: ToastItem | undefined) {
     }
 }
 
-function dismissToast(id: number) {
+function dismissIsland(id: number) {
     // 只隐藏，不取消下载；取消仅在消息盒子里触发
-    toasts.value = toasts.value.filter((t) => t.id !== id);
+    islands.value = islands.value.filter((t) => t.id !== id);
 }
 
 function removeNotification(id: number) {
     const item = notifications.value.find((n) => n.id === id);
     cancel_if_downloading(item);
     notifications.value = notifications.value.filter((n) => n.id !== id);
-    toasts.value = toasts.value.filter((t) => t.id !== id);
+    islands.value = islands.value.filter((t) => t.id !== id);
 }
 
 /**
@@ -504,12 +504,12 @@ function removeNotification(id: number) {
  */
 async function retry_download(id: number): Promise<void> {
     const item =
-        toasts.value.find((t) => t.id === id) ??
+        islands.value.find((t) => t.id === id) ??
         notifications.value.find((t) => t.id === id);
     const action = item?.retry;
     if (!item || !action) return;
     item.retry = undefined;
-    dismissToast(id);
+    dismissIsland(id);
     try {
         await action.run();
     } catch (e) {
@@ -524,15 +524,15 @@ function markAllRead() {
 
 // ---- JDK 下载提示 ----
 
-function find_jdk(id: string): ToastItem | undefined {
-    const match = (t: ToastItem) => t.kind === 'jdk' && t.jdk?.id === id;
-    return toasts.value.find(match) ?? notifications.value.find(match);
+function find_jdk(id: string): NotificationItem | undefined {
+    const match = (t: NotificationItem) => t.kind === 'jdk' && t.jdk?.id === id;
+    return islands.value.find(match) ?? notifications.value.find(match);
 }
 
 /** 开始一次 JDK 下载提示（进度随后由 jdk-download-progress 事件驱动） */
 function beginJdkDownload(meta: JdkStartMeta): void {
     if (find_jdk(meta.id)) return;
-    const item: ToastItem = {
+    const item: NotificationItem = {
         id: next_id++,
         level: 'info',
         title: `正在下载 JDK：${meta.vendorLabel} Java ${meta.featureVersion}`,
@@ -551,7 +551,7 @@ function beginJdkDownload(meta: JdkStartMeta): void {
             finished: false,
         },
     };
-    toasts.value.push(item);
+    islands.value.push(item);
     notifications.value.unshift(item);
 }
 
@@ -596,12 +596,12 @@ function cancelJdkDownload(id: string): void {
         .catch((e) => console.error('取消 JDK 下载失败:', e));
 }
 
-export function useToastStore() {
+export function useNotificationStore() {
     return {
-        toasts,
+        islands,
         notifications,
-        pushToast,
-        dismissToast,
+        pushNotification,
+        dismissIsland,
         removeNotification,
         retry_download,
         markAllRead,

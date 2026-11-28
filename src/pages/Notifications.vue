@@ -6,14 +6,14 @@ import "@mdui/icons/error--outlined.js";
 import "@mdui/icons/close.js";
 import "@mdui/icons/arrow-back.js";
 import "@mdui/icons/refresh.js";
-import DownloadToastDetail from "../components/DownloadToastDetail.vue";
-import JdkToastDetail from "../components/JdkToastDetail.vue";
-import { can_retry, ToastLevel, useToastStore } from "../libs/toast";
+import DownloadNotificationDetail from "../components/DownloadNotificationDetail.vue";
+import JdkNotificationDetail from "../components/JdkNotificationDetail.vue";
+import { can_retry, NotificationLevel, useNotificationStore } from "../libs/notifications";
 
 const { notifications, removeNotification, retry_download, markAllRead } =
-  useToastStore();
+  useNotificationStore();
 
-function level_icon(level: ToastLevel): string {
+function level_icon(level: NotificationLevel): string {
   switch (level) {
     case "success":
       return "check-circle--outlined";
@@ -26,7 +26,7 @@ function level_icon(level: ToastLevel): string {
   }
 }
 
-function level_color(level: ToastLevel): string {
+function level_color(level: NotificationLevel): string {
   switch (level) {
     case "warning":
       return "rgb(var(--mdui-color-tertiary))";
@@ -72,8 +72,8 @@ function fmt_time(ts: number): string {
         ></component>
         <div class="item-text">
           <p class="item-title">{{ n.title }}</p>
-          <download-toast-detail v-if="n.download" :state="n.download" />
-          <jdk-toast-detail v-else-if="n.jdk" :state="n.jdk" :level="n.level" />
+          <download-notification-detail v-if="n.download" :state="n.download" />
+          <jdk-notification-detail v-else-if="n.jdk" :state="n.jdk" :level="n.level" />
           <p v-else-if="n.message" class="item-message">{{ n.message }}</p>
           <sub class="item-time">{{ fmt_time(n.timestamp) }}</sub>
         </div>

@@ -20,10 +20,10 @@ import {
 import { SUPPORTED_LOADERS, type LoaderId } from "../../libs/loader";
 import { get_loader_choice } from "../../libs/loader_choice";
 import { neo_forge_supported } from "../../libs/mc_version";
-import { register_retry, useToastStore } from "../../libs/toast";
+import { register_retry, useNotificationStore } from "../../libs/notifications";
 
 const route = useRoute();
-const { pushToast } = useToastStore();
+const { pushNotification } = useNotificationStore();
 
 const LOADER_KEY = "loader";
 
@@ -89,7 +89,7 @@ interface InstallRequest {
 function build_request(): InstallRequest | null {
   if (!version.value) return null;
   if (queryLoader.value && (!choice.value || !choice.value.version)) {
-    pushToast({
+    pushNotification({
       level: "warning",
       title: "加载器信息不完整",
       message: "请回到「环境配置」步骤重新选择加载器版本",
@@ -118,7 +118,7 @@ function build_request(): InstallRequest | null {
  * 不会把已下载的内容重来一遍。
  *
  * 认证用的匹配条件与后端开始事件携带的字段对齐（版本 + 是否整合包 + 加载器类型），
- * 以免并发提交时认领到别人的 Toast 条目。
+ * 以免并发提交时认领到别人的 通知条目。
  */
 async function submit(request: InstallRequest): Promise<void> {
   register_retry(
@@ -142,7 +142,7 @@ function startTask(): boolean {
   const request = build_request();
   if (!request) return false;
   submit(request).catch((e) => {
-    pushToast({
+    pushNotification({
       level: "error",
       title: "提交下载任务失败",
       message: String(e),

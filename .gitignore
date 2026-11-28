@@ -27,3 +27,4 @@ dist-ssr
 
 # AI Agents
 .opencode/*
+.claude/*

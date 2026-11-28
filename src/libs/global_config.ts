@@ -16,7 +16,7 @@ import {
   fetch_system_color,
   save_main_config,
 } from "./query_backend";
-import { useToastStore } from "./toast";
+import { useNotificationStore } from "./notifications";
 import { apply_appearance, MAX_BACKGROUND_BLUR } from "./appearance";
 
 export { MAX_BACKGROUND_BLUR };
@@ -354,7 +354,7 @@ const ALL_FIELDS: readonly FieldSpec[] = [
 
 const SAVE_DEBOUNCE_MS = 500;
 
-const { pushToast } = useToastStore();
+const { pushNotification } = useNotificationStore();
 
 const values = ref<GlobalConfigValues | null>(null);
 const loaded = ref(false);
@@ -481,7 +481,7 @@ function run_save(): void {
     .catch((e) => {
       console.error("保存全局配置失败:", e);
       status.value = "error";
-      pushToast({
+      pushNotification({
         level: "error",
         title: "保存全局配置失败",
         message: String(e),
@@ -489,7 +489,7 @@ function run_save(): void {
       // 写入失败时本地改动仍然有效（dirty 保持），因此外部变更只能继续暂缓——
       // 明确告知用户，避免看起来像“配置没有同步”。
       if (remote_pending) {
-        pushToast({
+        pushNotification({
           level: "warning",
           title: "配置文件在外部有变更",
           message:

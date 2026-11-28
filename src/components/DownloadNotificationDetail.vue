@@ -2,10 +2,10 @@
 import '@mdui/icons/arrow-forward.js';
 import { computed } from 'vue';
 import {
-    ALL_PHASES, DownloadPhase, DownloadPhaseState, DownloadToastState, PHASE_LABELS,
-} from '../libs/toast';
+    ALL_PHASES, DownloadPhase, DownloadPhaseState, DownloadNotificationState, PHASE_LABELS,
+} from '../libs/notifications';
 
-const props = defineProps<{ state: DownloadToastState }>();
+const props = defineProps<{ state: DownloadNotificationState }>();
 
 const LOADER_PHASES = new Set<DownloadPhase>([
     'loaderInstaller',

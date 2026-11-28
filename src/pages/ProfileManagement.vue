@@ -9,10 +9,10 @@ import {
   set_default_profile,
   useProfileStore,
 } from "../libs/profile";
-import { useToastStore } from "../libs/toast";
+import { useNotificationStore } from "../libs/notifications";
 
 const { profiles, current, refresh } = useProfileStore();
-const { pushToast } = useToastStore();
+const { pushNotification } = useNotificationStore();
 
 const username = ref("");
 
@@ -27,16 +27,16 @@ function is_current(id: string) {
 async function create_offline() {
   const name = username.value.trim();
   if (!name) {
-    pushToast({ level: "warning", title: "请输入玩家名" });
+    pushNotification({ level: "warning", title: "请输入玩家名" });
     return;
   }
   try {
     await create_game_profile("offline", name);
     username.value = "";
     await refresh();
-    pushToast({ level: "success", title: "已创建离线档案", message: name });
+    pushNotification({ level: "success", title: "已创建离线档案", message: name });
   } catch (e) {
-    pushToast({ level: "error", title: "创建失败", message: String(e) });
+    pushNotification({ level: "error", title: "创建失败", message: String(e) });
   }
 }
 
@@ -44,9 +44,9 @@ async function switch_to(id: string) {
   try {
     await set_default_profile(id);
     await refresh();
-    pushToast({ level: "success", title: "已切换档案" });
+    pushNotification({ level: "success", title: "已切换档案" });
   } catch (e) {
-    pushToast({ level: "error", title: "切换失败", message: String(e) });
+    pushNotification({ level: "error", title: "切换失败", message: String(e) });
   }
 }
 
@@ -54,9 +54,9 @@ async function remove(id: string) {
   try {
     await delete_game_profile(id);
     await refresh();
-    pushToast({ level: "success", title: "已删除档案" });
+    pushNotification({ level: "success", title: "已删除档案" });
   } catch (e) {
-    pushToast({ level: "error", title: "删除失败", message: String(e) });
+    pushNotification({ level: "error", title: "删除失败", message: String(e) });
   }
 }
 </script>

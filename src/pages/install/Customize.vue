@@ -13,12 +13,12 @@ import {
 } from "../../libs/instance_customize";
 import { list_instances } from "../../libs/instance";
 import { type JavaInstallation, list_local_javas } from "../../libs/jdk";
-import { useToastStore } from "../../libs/toast";
+import { useNotificationStore } from "../../libs/notifications";
 import "@mdui/icons/coffee.js";
 import "@mdui/icons/refresh.js";
 
 const route = useRoute();
-const { pushToast } = useToastStore();
+const { pushNotification } = useNotificationStore();
 
 const version = computed(() => single_version_from_query(route.query));
 const version_id = computed(() => String(version.value?.id ?? ""));
@@ -41,7 +41,7 @@ function refresh_javas(): void {
     })
     .catch((e) => {
       console.error("扫描本地 Java 失败:", e);
-      pushToast({
+      pushNotification({
         level: "warning",
         title: "扫描本地 Java 失败",
         message: String(e),
@@ -109,7 +109,7 @@ async function beforeNext(): Promise<boolean> {
   const card = cardRef.value;
   if (!card) return true;
   if (card.validate()) return true;
-  pushToast({
+  pushNotification({
     level: "warning",
     title: "表单校验未通过",
     message: card.firstError() ?? "请修正标注的字段后再继续",
