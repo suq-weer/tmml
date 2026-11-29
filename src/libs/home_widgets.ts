@@ -7,7 +7,7 @@ export interface HomeWidget { id: string; kind: WidgetKind; size: WidgetSize; co
 export const MAX_HOME_WIDGETS = 24;
 const STORAGE_KEY = 'tmml.home.widgets.v1';
 export const WIDGET_CATALOG: { kind: WidgetKind; title: string; description: string; icon: string; sizes: WidgetSize[] }[] = [
-  { kind: 'instances', title: '已安装实例', description: '快速启动游戏，或查看详情、修改与删除实例。', icon: 'apps--outlined', sizes: ['compact', 'detailed'] },
+  { kind: 'instances', title: '已安装实例', description: '打开实例 Island，查看状态、调整设置并启动或删除实例。', icon: 'apps--outlined', sizes: ['compact', 'detailed'] },
   { kind: 'system', title: '系统监视', description: '实时查看 CPU、内存与逻辑核心数。', icon: 'memory--outlined', sizes: ['linear', 'circular'] },
   { kind: 'quiz', title: '你知道吗？', description: '在主页读一条 Minecraft 小知识。', icon: 'question-mark', sizes: ['default'] },
 ];

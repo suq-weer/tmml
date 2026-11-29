@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test:islands": "node tests/islands.test.mjs",
+    "test:islands": "node --test tests/islands.test.mjs tests/running-islands.test.mjs",
     "tauri": "tauri",
     "test:home": "node --test tests/home-widgets.test.mjs"
   },

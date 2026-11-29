@@ -10,7 +10,7 @@ import {
   get_profile_avatar,
   useProfileStore,
 } from "./libs/profile";
-import { launch_backend } from "./libs/running";
+import { open_instance } from "./libs/running";
 import {
   trackRouteTransition,
   useRouteTransitionName,
@@ -28,7 +28,7 @@ import "@mdui/icons/notifications";
 import "@mdui/icons/group.js";
 import "@mdui/icons/checkroom.js";
 import "@mdui/icons/settings.js";
-import "@mdui/icons/play-circle.js";
+import "@mdui/icons/open-in-new.js";
 import "@mdui/icons/person-add-alt-1.js";
 import "@mdui/icons/minimize.js";
 import "@mdui/icons/crop-square.js";
@@ -77,25 +77,22 @@ function push(route: string) {
   router.push(route);
 }
 
-function relaunch_last() {
+function open_last_instance() {
   const last = lastLaunched.value;
   if (!last) {
     pushNotification({
       level: "warning",
-      title: "最近没有运行任何实例，请先在实例列表启动一个",
+      title: "最近没有运行任何实例，请先打开实例 Island 并启动游戏",
       message: "注意：此通知出现可能是一个未预料的现象",
     });
     return;
   }
-  launch_backend({
+  open_instance({
     id: last.dir,
     name: last.name,
     versionId: last.versionId,
     path: `versions/${last.dir}`,
     icon: instance_icon_src.value,
-  }).catch((e) => {
-    console.error("继续启动失败:", e);
-    pushNotification({ level: "error", title: "启动失败", message: String(e) });
   });
 }
 
@@ -192,14 +189,14 @@ onMounted(async () => {
                   {{ lastLaunched.name }} 继续
                 </div>
                 <div style="flex-grow: 1" />
-                <mdui-button @click="relaunch_last()" variant="elevated">
-                  <mdui-icon-play-circle slot="icon"></mdui-icon-play-circle>
-                  运行实例
+                <mdui-button @click="open_last_instance()" variant="elevated">
+                  <mdui-icon-open-in-new slot="icon"></mdui-icon-open-in-new>
+                  打开实例
                 </mdui-button>
               </div>
             </template>
             <template v-else>
-              最近没有运行任何实例，请先在实例列表启动一个
+              最近没有运行任何实例，请先打开实例 Island 并启动游戏
             </template>
           </sub>
         </mdui-card>

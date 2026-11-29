@@ -1,7 +1,5 @@
 <script setup lang="ts">
-import "@mdui/icons/play-arrow.js";
-import "@mdui/icons/edit.js";
-import "@mdui/icons/delete.js";
+import "@mdui/icons/chevron-right.js";
 import "@mdui/icons/file-present.js";
 import { MinecraftInstance } from "../../libs/instance";
 import MCIcon from "../../assets/mc_icon.png";
@@ -14,11 +12,7 @@ const props = defineProps<
   }
 >();
 
-const emit = defineEmits<{
-  (e: "launch", instance: MinecraftInstance): void;
-  (e: "edit"): void;
-  (e: "delete"): void;
-}>();
+const emit = defineEmits<{ open: [] }>();
 function formatDate(value: string): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? '未知时间' : date.toLocaleDateString('zh-CN');
@@ -30,7 +24,7 @@ function formatDate(value: string): string {
     class="instance-once-list-item"
     clickable
     :class="{ detailed: props.detailed }"
-    @click="emit('launch', props)"
+    @click="emit('open')"
   >
     <mdui-avatar :src="props.icon || MCIcon" slot="icon" class="icon" />
     <div class="text">
@@ -45,14 +39,7 @@ function formatDate(value: string): string {
         {{ props.versionId }}</sub
       >
     </div>
-    <div v-if="props.detailed" slot="end-icon" class="instance-actions" @click.stop @keydown.stop>
-      <mdui-button-icon :aria-label="`修改 ${props.name}`" title="修改实例" @click.stop="emit('edit')"><mdui-icon-edit /></mdui-button-icon>
-      <mdui-button-icon :aria-label="`删除 ${props.name}`" title="删除实例" @click.stop="emit('delete')"><mdui-icon-delete /></mdui-button-icon>
-    </div>
-    <mdui-icon-play-arrow v-else
-      slot="end-icon"
-      class="end-icon-item"
-    ></mdui-icon-play-arrow>
+    <mdui-icon-chevron-right slot="end-icon" class="end-icon-item" />
   </mdui-list-item>
 </template>
 
@@ -60,7 +47,6 @@ function formatDate(value: string): string {
 .detailed .text { line-height: 1.5; margin-top: 0; }
 .detailed .main-text { margin: 0; }
 .detail-text { font-size: 12px; margin: 4px 0; overflow-wrap: anywhere; }
-.instance-actions { display: flex; flex-wrap: wrap; }
 
 .instance-once-list-item {
   .end-icon-item {

@@ -14,10 +14,10 @@ export interface RunningInstance {
 
 /**
  * 会话生命周期：
- * launching 启动中 -> running 运行中 -> exited 已停止 / error 启动失败
+ * idle 未启动 -> launching 启动中 -> running 运行中 -> exited 已停止 / error 启动失败
  * 进入 terminal 状态（exited/error）后不自动销毁，由用户在面板里手动销毁。
  */
-export type RunningStatus = 'launching' | 'running' | 'exited' | 'error';
+export type RunningStatus = 'idle' | 'launching' | 'running' | 'exited' | 'error';
 
 /** 日志来源：system 为启动器自身流程（natives/命令等），game 为 Minecraft 输出 */
 export type LogKind = 'system' | 'game';
@@ -29,13 +29,17 @@ export interface IslandLogLine {
 
 export interface RunningSession {
     id: number;
+    /** Rust 会话编号；Island 的编号在启动前后保持稳定。 */
+    backendSessionId?: number;
     instance: RunningInstance;
     summary: string;
     status: RunningStatus;
     launchedAt: number;
+    /** 收到退出或启动失败事件时记录，收起、重开 Island 后仍保留。 */
+    endedAt: number | null;
     /** 最近一次成为“活跃/展开目标”的时间戳，用于 Dock 排序 */
     lastActive: number;
-    /** 由实例列表启动的新会话（非 Dock 点击），用于“直接展开”分支 */
+    /** 由实例列表打开的面板（非 Dock 点击），用于“直接展开”分支 */
     freshOpen: boolean;
     pid: number | null;
     exitCode: number | null;
@@ -63,13 +67,15 @@ interface LaunchReply {
 const MAX_LOG_LINES = 800;
 
 let next_session_id = 1;
+let next_idle_id = Number.MAX_SAFE_INTEGER;
+const launchingInstances = new Set<string>();
 
 const sessions = ref<RunningSession[]>([]);
 const expandedId = ref<number | null>(null);
 /** 每个会话的日志行（独立于会话是否已注册，事件先到会先缓冲） */
 const logsBySid = reactive<Record<number, IslandLogLine[]>>({});
 /** 最近一次状态（会话尚未创建时先记录，创建时补挂） */
-const latestState = reactive<Record<number, Omit<SessionStatePayload, 'sessionId'>>>({});
+const latestState = reactive<Record<number, Omit<SessionStatePayload, 'sessionId'> & { endedAt: number | null }>>({});
 
 function sort_by_active(list: RunningSession[]): RunningSession[] {
     return [...list].sort((a, b) => b.lastActive - a.lastActive);
@@ -80,45 +86,75 @@ export function reorder_recent() {
     sessions.value = sort_by_active(sessions.value);
 }
 
+/** 打开实例 Island，不创建游戏进程；同一实例始终复用已有面板。 */
+export function open_instance(instance: RunningInstance): RunningSession {
+    const existing = sessions.value.find(s => s.instance.id === instance.id);
+    if (existing) {
+        existing.instance = { ...instance };
+        focus_session(existing.id);
+        return existing;
+    }
+    const session: RunningSession = {
+        id: next_idle_id--, instance: { ...instance }, summary: instance.name,
+        status: 'idle', launchedAt: 0, endedAt: null, lastActive: Date.now(), freshOpen: true,
+        pid: null, exitCode: null,
+    };
+    sessions.value = [session, ...sessions.value];
+    expandedId.value = session.id;
+    return session;
+}
+
 /**
  * 注册会话（launch 成功拿到 sessionId 后调用）。
  * 会话可能在事件之后才创建，因此补挂已缓冲的日志与最新状态。
  */
 export function launch_instance(instance: RunningInstance, sessionId?: number): RunningSession {
-    const id = sessionId ?? next_session_id++;
-    const st = latestState[id];
+    const backendId = sessionId ?? next_session_id++;
+    const existing = sessions.value.find(s => s.instance.id === instance.id);
+    const id = existing?.id ?? backendId;
+    const st = latestState[backendId];
     const session: RunningSession = {
         id,
+        backendSessionId: backendId,
         instance,
         summary: instance.name,
         status: st?.status ?? 'launching',
         launchedAt: Date.now(),
+        endedAt: st?.endedAt ?? null,
         lastActive: Date.now(),
         freshOpen: true,
         pid: st?.pid ?? null,
         exitCode: st?.exitCode ?? null,
         message: st?.message ?? null,
     };
-    if (!logsBySid[id]) logsBySid[id] = [];
-    sessions.value = [session, ...sessions.value];
+    logsBySid[id] = logsBySid[backendId] ?? [];
+    if (id !== backendId) delete logsBySid[backendId];
+    if (existing?.backendSessionId != null && existing.backendSessionId !== backendId) delete latestState[existing.backendSessionId];
+    if (existing) Object.assign(existing, session);
+    else sessions.value = [session, ...sessions.value];
     expandedId.value = id;
     pushNotification({ level: 'info', title: '正在启动 '+instance.name})
-    return session;
+    return existing ?? session;
 }
 
 /** 真实启动：调用后端创建会话，再用返回的 sessionId 注册岛。按实例 id（＝目录名）定位实例 */
 export async function launch_backend(instance: RunningInstance): Promise<number> {
-    const reply = await invoke<LaunchReply>('launch_minecraft', {
-        instanceId: instance.id,
-    });
-    launch_instance(instance, reply.sessionId);
-    return reply.sessionId;
+    const existing = sessions.value.find(s => s.instance.id === instance.id && !is_terminal(s.status));
+    if (existing) { focus_session(existing.id); return existing.id; }
+    if (launchingInstances.has(instance.id)) throw new Error('此实例正在启动，请稍候');
+    launchingInstances.add(instance.id);
+    try {
+        const reply = await invoke<LaunchReply>('launch_minecraft', { instanceId: instance.id });
+        return launch_instance(instance, reply.sessionId).id;
+    } finally { launchingInstances.delete(instance.id); }
 }
 
 /** 终止运行中的 Minecraft（保留面板，等待 exited 事件把状态置为“已停止”） */
 export async function stop_session(id: number) {
     try {
-        await invoke('stop_minecraft_session', { sessionId: id });
+        const session = sessions.value.find(s => s.id === id);
+        if (!session || is_terminal(session.status)) return;
+        await invoke('stop_minecraft_session', { sessionId: session.backendSessionId ?? id });
     } catch (e) {
         console.error('停止会话失败:', e);
         pushNotification({ level: 'error', title: '停止实例 '+id+' 失败', message: (e as string).slice(0, 20) });
@@ -127,10 +163,13 @@ export async function stop_session(id: number) {
 
 /** 销毁面板：移除会话、日志与缓冲状态（仅应在 terminal 状态下由用户触发） */
 export function destroy_session(id: number) {
+    const session = sessions.value.find(s => s.id === id);
+    if (session && !is_terminal(session.status)) return;
     if (expandedId.value === id) expandedId.value = null;
     sessions.value = sessions.value.filter((s) => s.id !== id);
     delete logsBySid[id];
     delete latestState[id];
+    if (session?.backendSessionId != null) delete latestState[session.backendSessionId];
 }
 
 /**
@@ -189,29 +228,37 @@ function patch_session_state(
     id: number,
     partial: Partial<Pick<RunningSession, 'status' | 'pid' | 'exitCode' | 'message'>>,
 ) {
-    latestState[id] = {
-        status: partial.status ?? latestState[id]?.status ?? 'launching',
-        pid: partial.pid ?? null,
-        exitCode: partial.exitCode ?? null,
-        message: partial.message ?? null,
-    };
-    const s = sessions.value.find((x) => x.id === id);
-    if (!s) return;
-    if (partial.status !== undefined) s.status = partial.status;
-    if (partial.pid !== undefined) s.pid = partial.pid;
-    if (partial.exitCode !== undefined) s.exitCode = partial.exitCode;
-    if (partial.message !== undefined) s.message = partial.message;
+    const session = sessions.value.find(s => s.id === id);
+    const backendId = session?.backendSessionId ?? id;
+    const previous = latestState[backendId];
+    apply_state({
+        sessionId: backendId,
+        status: partial.status ?? session?.status ?? previous?.status ?? 'launching',
+        pid: partial.pid ?? session?.pid ?? previous?.pid,
+        exitCode: partial.exitCode ?? session?.exitCode ?? previous?.exitCode,
+        message: partial.message ?? session?.message ?? previous?.message,
+    });
 }
 
 function apply_state(payload: SessionStatePayload) {
     const { sessionId, ...rest } = payload;
-    latestState[sessionId] = rest;
-    const s = sessions.value.find((x) => x.id === sessionId);
+    const endedAt = payload.status === 'exited' || payload.status === 'error'
+        ? latestState[sessionId]?.endedAt ?? Date.now()
+        : null;
+    latestState[sessionId] = { ...rest, endedAt };
+    const s = sessions.value.find((x) => (x.backendSessionId ?? x.id) === sessionId);
     if (!s) return;
     s.status = payload.status;
+    s.endedAt = endedAt;
     s.pid = payload.pid ?? null;
     s.exitCode = payload.exitCode ?? null;
     if (payload.message !== undefined) s.message = payload.message;
+}
+
+/** 以结束时刻冻结时长；新一轮启动会重置 launchedAt 和 endedAt。 */
+export function session_elapsed_ms(session: RunningSession, now = Date.now()): number {
+    if (session.status === 'idle') return 0;
+    return Math.max(0, (session.endedAt ?? now) - session.launchedAt);
 }
 
 /** 纯前端预览（无 Tauri 后端）时的演示会话：模拟启动 → 运行并滚动几条假日志 */
@@ -234,7 +281,8 @@ export function demo_session(instance: RunningInstance): number {
 }
 
 function handle_log(payload: SessionLogPayload) {
-    append_log(payload.sessionId, {
+    const session = sessions.value.find(s => (s.backendSessionId ?? s.id) === payload.sessionId);
+    append_log(session?.id ?? payload.sessionId, {
         text: payload.text,
         kind: payload.kind === 'system' ? 'system' : 'game',
     });
@@ -273,6 +321,7 @@ export type PillRole = 'normal' | 'hold' | 'land';
 
 export function status_text(s: RunningStatus): string {
     switch (s) {
+        case 'idle': return '未启动';
         case 'running': return '运行中';
         case 'launching': return '启动中';
         case 'error': return '启动失败';
@@ -280,9 +329,9 @@ export function status_text(s: RunningStatus): string {
     }
 }
 
-/** 是否已结束（正常/异常退出或启动失败）：此时面板右上角只提供「销毁面板」 */
+/** 尚未启动或已经结束，可以启动、删除实例及关闭 Island。 */
 export function is_terminal(s: RunningStatus): boolean {
-    return s === 'exited' || s === 'error';
+    return s === 'idle' || s === 'exited' || s === 'error';
 }
 
 export function status_class(s: RunningStatus): string {
@@ -298,6 +347,7 @@ export function pill_dot_class(s: RunningStatus): string {
 export function useRunningStore() {
     return {
         sessions,
+        open_instance,
         expandedId,
         logsBySid,
         latestState,

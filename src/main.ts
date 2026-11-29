@@ -15,7 +15,6 @@ import ProfileManagement from "./pages/ProfileManagement.vue";
 import Home from "./pages/Home.vue";
 import HomeWidgetSizes from "./pages/HomeWidgetSizes.vue";
 import HomeWidgets from "./pages/HomeWidgets.vue";
-import InstanceSettings from "./pages/InstanceSettings.vue";
 import Download from "./pages/Download.vue";
 import Content from "./pages/download/Content.vue";
 import Game from "./pages/download/Game.vue";
@@ -62,7 +61,6 @@ const router = createRouter({
     { path: "/", component: Home },
     { path: "/home/widgets", component: HomeWidgets },
     { path: "/home/widgets/:kind", component: HomeWidgetSizes },
-    { path: "/instances/:id/settings", name: "instance-settings", component: InstanceSettings },
     {
       path: "/download",
       component: Download,

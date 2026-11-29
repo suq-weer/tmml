@@ -1,12 +1,16 @@
 <script lang="ts" setup>
 import "@mdui/icons/stop.js";
+import "@mdui/icons/play-arrow.js";
+import "@mdui/icons/delete.js";
 import "@mdui/icons/close.js";
 import "@mdui/icons/keyboard-arrow-down.js";
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
+import InstanceSettingsPanel from "../InstanceSettingsPanel.vue";
 import MCIcon from "../../assets/mc_icon.png";
 import { renderLogLine } from "../../libs/logfmt";
 import {
   is_terminal,
+  session_elapsed_ms,
   status_class,
   status_text,
   type IslandLogLine,
@@ -14,9 +18,9 @@ import {
 } from "../../libs/running";
 
 /**
- * 守护进程面板内容（纯展示）。
+ * 实例 Island 内容：共享标题、状态日志与专属设置。
  * 宿主负责把它作为形变主体（.island-panel）的内部内容，因此这里只暴露
- * 头像元素与日志滚动能力，不处理任何几何动画。
+ * 头像元素、日志滚动能力与离开前保存检查，不处理任何几何动画。
  */
 const props = defineProps<{
   session: RunningSession;
@@ -29,26 +33,25 @@ const emit = defineEmits<{
   (e: "destroy"): void;
 }>();
 
+const settings = ref<InstanceType<typeof InstanceSettingsPanel> | null>(null);
+const beforeLeave = () => settings.value?.beforeLeave() ?? Promise.resolve(true);
+function rename(name: string) { props.session.instance.name = name; props.session.summary = name; }
 const avatarEl = ref<HTMLElement | null>(null);
 const logAreaEl = ref<HTMLElement | null>(null);
 
-/** 运行时长需要走独立时钟，否则没有状态变更时不会重渲染 */
-const now = ref(Date.now());
-let timer: number | undefined;
-
-onMounted(() => {
-  timer = window.setInterval(() => {
-    now.value = Date.now();
-  }, 1000);
-});
-
-onBeforeUnmount(() => {
-  if (timer !== undefined) window.clearInterval(timer);
-});
-
 const icon = computed(() => props.session.instance.icon || MCIcon);
 const terminal = computed(() => is_terminal(props.session.status));
-const elapsed = computed(() => fmtElapsed(now.value - props.session.launchedAt));
+const active = computed(() => !terminal.value || !!settings.value?.launching);
+/** 仅活动会话刷新时钟，结束时长由 store 中的 endedAt 固定。 */
+const now = ref(Date.now());
+let timer: number | undefined;
+watch(() => props.session.status, () => {
+  if (timer !== undefined) window.clearInterval(timer);
+  now.value = Date.now();
+  if (!terminal.value) timer = window.setInterval(() => { now.value = Date.now(); }, 1000);
+}, { immediate: true });
+onBeforeUnmount(() => { if (timer !== undefined) window.clearInterval(timer); });
+const elapsed = computed(() => fmtElapsed(session_elapsed_ms(props.session, now.value)));
 
 function pad2(n: number) {
   return String(n).padStart(2, "0");
@@ -65,6 +68,7 @@ function fmtElapsed(ms: number) {
 
 /** 状态末行文案：运行中显示运行时长，结束时展示退出/失败原因 */
 function statusHint(s: RunningSession) {
+  if (s.status === "idle") return "点击右上角启动按钮启动游戏";
   if (s.status === "error") return s.message ?? "启动失败";
   if (s.status === "exited")
     return s.message ?? `已退出（代码 ${s.exitCode ?? "?"}）`;
@@ -77,7 +81,7 @@ function scrollLogToBottom() {
   if (area) area.scrollTop = area.scrollHeight;
 }
 
-defineExpose({ avatarEl, logAreaEl, scrollLogToBottom });
+defineExpose({ avatarEl, logAreaEl, scrollLogToBottom, beforeLeave });
 </script>
 
 <template>
@@ -93,22 +97,29 @@ defineExpose({ avatarEl, logAreaEl, scrollLogToBottom });
         {{ status_text(session.status) }}
       </span>
       <div class="island-actions">
-        <template v-if="terminal">
-          <mdui-button-icon title="销毁面板" @click="emit('destroy')">
+        <mdui-button-icon :title="active ? '停止实例' : '启动实例'" :aria-label="active ? '停止实例' : '启动实例'"
+          :loading="settings?.launching ?? false" :disabled="active ? !!settings?.launching : !settings?.canLaunch"
+          @click="active ? emit('stop') : settings?.launch()">
+          <mdui-icon-stop v-if="active" />
+          <mdui-icon-play-arrow v-else />
+        </mdui-button-icon>
+        <mdui-button-icon title="删除实例" aria-label="删除实例" :disabled="!settings?.canDelete" @click="settings?.requestDelete()">
+          <mdui-icon-delete :class="{ 'delete-icon': settings?.canDelete }" />
+        </mdui-button-icon>
+        <mdui-button-icon title="收起为胶囊" @click="emit('collapse')">
+          <mdui-icon-keyboard-arrow-down />
+        </mdui-button-icon>
+        <template v-if="!active">
+          <mdui-button-icon title="关闭实例 Island" @click="emit('destroy')">
             <mdui-icon-close></mdui-icon-close>
-          </mdui-button-icon>
-        </template>
-        <template v-else>
-          <mdui-button-icon title="收起为胶囊" @click="emit('collapse')">
-            <mdui-icon-keyboard-arrow-down></mdui-icon-keyboard-arrow-down>
-          </mdui-button-icon>
-          <mdui-button-icon title="结束会话" @click="emit('stop')">
-            <mdui-icon-stop></mdui-icon-stop>
           </mdui-button-icon>
         </template>
       </div>
     </header>
 
+    <InstanceSettingsPanel ref="settings" :session="session" @saved="rename" @deleted="emit('destroy')" @collapse="emit('collapse')">
+    <template #state>
+    <div class="state-content">
     <div class="island-stats">
       <div class="stat">
         <div class="stat-num">{{ session.pid ?? "—" }}</div>
@@ -121,7 +132,7 @@ defineExpose({ avatarEl, logAreaEl, scrollLogToBottom });
         <div class="stat-label">退出代码</div>
       </div>
       <div class="stat">
-        <div class="stat-num">{{ elapsed }}</div>
+        <div class="stat-num">{{ session.status === "idle" ? "—" : elapsed }}</div>
         <div class="stat-label">已运行</div>
       </div>
     </div>
@@ -136,10 +147,13 @@ defineExpose({ avatarEl, logAreaEl, scrollLogToBottom });
           <code v-html="renderLogLine(line.text, line.kind)" />
         </p>
         <p v-if="logs.length === 0" class="log-empty">
-          暂无输出，等待会话数据…
+          {{ session.status === "idle" ? "实例尚未启动，点击右上角启动按钮开始游戏。" : "暂无输出，等待会话数据…" }}
         </p>
       </div>
     </div>
+    </div>
+    </template>
+    </InstanceSettingsPanel>
   </div>
 </template>
 
@@ -150,8 +164,11 @@ defineExpose({ avatarEl, logAreaEl, scrollLogToBottom });
   flex-direction: column;
   min-height: 0;
   height: 100%;
+  box-sizing: border-box;
   padding: 14px 22px 16px;
 }
+
+.state-content { height: 100%; display: flex; flex-direction: column; min-height: 0; }
 
 .island-head {
   display: flex;
@@ -192,12 +209,16 @@ defineExpose({ avatarEl, logAreaEl, scrollLogToBottom });
   display: flex;
   gap: 4px;
   margin-left: 4px;
+  flex-shrink: 0;
 }
+
+.delete-icon { color: rgb(var(--mdui-color-error)); }
 
 .status-inner {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  white-space: nowrap;
 }
 
 .status-dot {
@@ -319,6 +340,11 @@ defineExpose({ avatarEl, logAreaEl, scrollLogToBottom });
   color: rgb(var(--mdui-color-on-surface-variant));
   opacity: 0.6;
   font-style: italic;
+}
+
+@media (max-width: 480px) {
+  .island-head { flex-wrap: wrap; row-gap: 8px; }
+  .island-actions { width: 100%; margin-left: 0; justify-content: flex-end; }
 }
 
 @keyframes daemon-blink {

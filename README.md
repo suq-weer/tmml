@@ -37,6 +37,25 @@
 - [ ] Modrinth api 适配
 - [ ] Curseforge api 适配
 
+## Linux PKG 分发
+
+GitHub Actions 的 Ubuntu 构建会在原有 Linux 产物之外，额外生成 Arch Linux x86_64 的 `.pkg.tar.zst` 安装包。下载 workflow 的 `too-many-minecraft-launcher-linux-x86_64-pkg` artifact，解压后运行：
+
+```sh
+sudo pacman -U ./too-many-minecraft-launcher-*.pkg.tar.zst
+```
+
+打包配方位于 `packaging/archlinux/PKGBUILD`，复用 Tauri 构建的 Debian 包，并从包内读取版本号。若要在 Arch Linux 上本地打包，先用 `bun run tauri build --bundles deb` 生成 Debian 包，再运行：
+
+```sh
+mkdir -p src-tauri/target/release/bundle/pkg
+cp packaging/archlinux/PKGBUILD src-tauri/target/release/bundle/pkg/
+cp src-tauri/target/release/bundle/deb/*.deb src-tauri/target/release/bundle/pkg/too-many-minecraft-launcher.deb
+cd src-tauri/target/release/bundle/pkg
+makepkg --geninteg >> PKGBUILD
+makepkg --nodeps
+```
+
 ## 推荐的 IDE 配置
 
 本项目建议使用 [VS Code](https://code.visualstudio.com/) 开发，安装工作区所有的建议插件可获得最佳开发体验。

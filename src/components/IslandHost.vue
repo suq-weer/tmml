@@ -152,6 +152,7 @@ const floatIcon = ref<string | null>(null);
 const ghostActive = ref(false);
 
 const backdropEl = ref<HTMLElement | null>(null);
+const runningPanel = ref<InstanceType<typeof RunningDaemonPanel> | null>(null);
 const panelEl = ref<HTMLElement | null>(null);
 const innerEl = ref<HTMLElement | null>(null);
 const floatEl = ref<HTMLElement | null>(null);
@@ -815,6 +816,7 @@ async function playSwitch(s: IslandSession, handoff: Handoff | null) {
 // ---- 收起：面板形变回大胶囊并置顶，其余胶囊缓动避让 ----
 async function playClose() {
   if (phase.value !== "open") return;
+  if (runningPanel.value && !await runningPanel.value.beforeLeave()) return;
   const s = contentSession.value;
   const p = panelEl.value;
   const inner = innerEl.value;
@@ -956,11 +958,14 @@ function onStop() {
   if (s && !isDownload(s)) stop_session(s.id);
 }
 
-function onDestroy() {
+async function onDestroy() {
   const s = contentSession.value;
   if (!s) return;
   if (isDownload(s)) dismissIsland(s.notification.id);
-  else destroy_session(s.id);
+  else {
+    if (runningPanel.value && !await runningPanel.value.beforeLeave()) return;
+    destroy_session(s.id);
+  }
   resetInstant();
 }
 
@@ -972,6 +977,12 @@ async function driveExpanded(id: number) {
   const handoff = pendingOrigin.value?.id === id ? pendingOrigin.value : null;
   pendingOrigin.value = null;
   if (phase.value === "open") {
+    if (contentId.value === id) return;
+    if (runningPanel.value && !await runningPanel.value.beforeLeave()) {
+      expandedId.value = contentId.value;
+      if (contentId.value != null) expandRunningSession(contentId.value);
+      return;
+    }
     await playSwitch(s, handoff);
     return;
   }
@@ -1105,7 +1116,7 @@ onBeforeUnmount(() => {
         <DownloadIslandPanel v-if="isDownload(contentSession)"
           :notification="contentSession.notification"
           @collapse="queueCollapse" @dismiss="onDestroy" />
-        <RunningDaemonPanel v-else
+        <RunningDaemonPanel v-else ref="runningPanel" :key="contentSession.id"
           :session="contentSession"
           :logs="logs"
           @collapse="queueCollapse"

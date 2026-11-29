@@ -1,0 +1,129 @@
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.java-card {
+  overflow: hidden;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 1rem 1.25rem 0.9rem;
+}
+
+.card-icon {
+  font-size: 1.75rem;
+  color: rgb(var(--mdui-color-primary));
+}
+
+.card-title {
+  font-size: var(--mdui-typescale-title-medium-size);
+  font-weight: var(--mdui-typescale-title-medium-weight);
+}
+
+.card-sub {
+  margin-top: 0.15rem;
+  font-size: 0.8125rem;
+  color: rgb(var(--mdui-color-on-surface-variant));
+}
+
+.head-spacer {
+  flex: 1;
+}
+
+.java-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.65rem 1.25rem;
+  transition: background-color var(--mdui-motion-duration-short3)
+    var(--mdui-motion-easing-standard);
+}
+
+.java-row + .java-row {
+  border-top: 1px solid rgb(var(--mdui-color-outline-variant));
+}
+
+.java-row.current {
+  background-color: rgba(var(--mdui-color-primary-container), 0.4);
+}
+
+.row-main {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.row-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-shrink: 0;
+}
+
+.row-path {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 0 100%;
+  white-space: nowrap;
+  font-size: 0.8125rem;
+  color: rgb(var(--mdui-color-on-surface-variant));
+}
+
+.row-vendor {
+  font-size: 0.8125rem;
+  color: rgb(var(--mdui-color-on-surface));
+}
+
+.row-tag {
+  padding: 0 0.4rem;
+  border-radius: var(--mdui-shape-corner-small);
+  background-color: rgb(var(--mdui-color-secondary-container));
+  color: rgb(var(--mdui-color-on-secondary-container));
+  font-size: 0.75rem;
+}
+
+.auto-text {
+  color: rgb(var(--mdui-color-on-surface-variant));
+}
+
+.runtime-badge {
+  --mdui-color-primary: var(--mdui-color-tertiary);
+}
+
+.empty {
+  padding: 1.25rem;
+  text-align: center;
+  color: rgb(var(--mdui-color-on-surface-variant));
+  font-size: 0.875rem;
+}
+
+.download-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 1rem;
+  padding: 1rem 1.25rem 0.5rem;
+}
+
+.vendor-note {
+  margin: 0;
+  padding: 0 1.25rem;
+  font-size: 0.8125rem;
+  color: rgb(var(--mdui-color-on-surface-variant));
+}
+
+.card-actions {
+  display: flex;
+  gap: 0.75rem;
+  padding: 0.75rem 1.25rem 1rem;
+}

@@ -9,7 +9,7 @@ withDefaults(defineProps<{ size?: WidgetSize; draggable?: boolean }>(), { size: 
 const { loading, refresh } = useInstalledInstances();
 </script>
 <template>
-  <HomeWidget title="已安装实例" subtitle="点击实例即可启动游戏" icon="apps--outlined" :draggable="draggable" flush>
+  <HomeWidget title="已安装实例" subtitle="点击实例打开 Island，查看状态与设置" icon="apps--outlined" :draggable="draggable" flush>
     <template #actions>
       <mdui-button-icon aria-label="刷新实例" title="刷新实例" :disabled="loading" @click="refresh"><mdui-icon-refresh :class="{ refreshing: loading }" /></mdui-button-icon>
       <mdui-button @click="$router.push('/download')">前往下载页</mdui-button>

@@ -1,0 +1,26 @@
+# Repackage the Debian bundle produced by Tauri; no application rebuild is needed.
+# Copy the bundle here as too-many-minecraft-launcher.deb, then run:
+#   makepkg --geninteg >> PKGBUILD
+#   makepkg --nodeps
+pkgname=too-many-minecraft-launcher
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='A Tauri Minecraft Launcher'
+arch=('x86_64')
+url='https://github.com/suq-weer/tmml'
+license=('GPL-3.0-only')
+depends=('webkit2gtk-4.1' 'gtk3' 'libappindicator' 'hicolor-icon-theme' 'xdg-utils')
+# The binary is already stripped by the Rust release build.
+options=('!strip' '!debug')
+source=("${pkgname}.deb")
+# Populate checksums with makepkg --geninteg before building.
+sha256sums=()
+
+pkgver() {
+  bsdtar -xOf "${srcdir}"/control.tar.* ./control |
+    sed -n 's/^Version: //p' | tr '-' '_'
+}
+
+package() {
+  bsdtar -xf "${srcdir}"/data.tar.* -C "${pkgdir}"
+}
