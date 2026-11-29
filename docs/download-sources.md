@@ -71,7 +71,8 @@ NeoForge 镜像列表并不兼容官方 Maven 列表 JSON。1.20.1 的 `version`
 
 - Modrinth `.mrpack`：读取 `modrinth.index.json`。
 - CurseForge ZIP：读取 `manifest.json`，按 `projectID` / `fileID` 查询平台文件。
-- 创建实例前以包内清单确定真实 Minecraft、加载器和精确版本，不能用搜索结果中的第一个游戏版本或最新加载器替代。
+- 选择整合包版本时只请求平台 API，读取该版本的 Minecraft 版本与加载器类型，不下载归档；元数据缺失或存在歧义时明确报错。
+- 正式安装才下载归档并按包内清单确定精确加载器版本，校验与 API 识别的环境一致，不用最新加载器替代整合包依赖。
 - 当前项目支持 Fabric、NeoForge；需要 Forge、Quilt 等加载器的包不能自动安装，应在创建前明确拒绝。
 - overrides 必须限制在实例目录内；不执行整合包内脚本。
 

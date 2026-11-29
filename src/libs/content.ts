@@ -93,17 +93,18 @@ export interface ModpackRequest {
   versionId: string;
 }
 
-/** 整合包预检：在创建实例前读取并校验包内环境。 */
-export interface ModpackPreflight {
+/** 从平台 API 获取整合包游戏版本与加载器类型，不下载归档。 */
+export interface ModpackMetadata {
   mcVersion: string;
   loader: string;
+  /** API 未提供精确版本时为空，正式安装时由包内清单确定。 */
   loaderVersion: string;
   name: string;
   warnings: string[];
 }
 
-export function preflight_modpack(source: ContentSource, versionId: string): Promise<ModpackPreflight> {
-  return invoke<ModpackPreflight>("preflight_modpack", { source, versionId });
+export function get_modpack_metadata(source: ContentSource, versionId: string): Promise<ModpackMetadata> {
+  return invoke<ModpackMetadata>("get_modpack_metadata", { source, versionId });
 }
 
 /** 实例摘要（含加载器探测结果） */

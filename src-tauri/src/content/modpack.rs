@@ -77,7 +77,7 @@ struct ManifestFile {
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ModpackPreflight {
+pub struct ModpackMetadata {
     pub mc_version: String,
     pub loader: String,
     pub loader_version: String,
@@ -85,7 +85,7 @@ pub struct ModpackPreflight {
     pub warnings: Vec<String>,
 }
 pub struct PreparedPack {
-    pub info: ModpackPreflight,
+    pub info: ModpackMetadata,
     files: Vec<ModpackFile>,
     bytes: Vec<u8>,
     prefixes: Vec<String>,
@@ -138,7 +138,7 @@ fn loader_info(
     mc: String,
     loaders: Vec<(String, String)>,
     name: String,
-) -> Result<ModpackPreflight> {
+) -> Result<ModpackMetadata> {
     if mc.trim().is_empty() {
         bail!("整合包缺少 Minecraft 精确版本");
     }
@@ -157,7 +157,7 @@ fn loader_info(
     {
         bail!("整合包未声明精确加载器版本");
     }
-    Ok(ModpackPreflight {
+    Ok(ModpackMetadata {
         mc_version: mc,
         loader,
         loader_version,
@@ -165,7 +165,7 @@ fn loader_info(
         warnings: vec![],
     })
 }
-fn parse_mrpack(text: &str) -> Result<(ModpackPreflight, Vec<ModpackFile>)> {
+fn parse_mrpack(text: &str) -> Result<(ModpackMetadata, Vec<ModpackFile>)> {
     let index: ModpackIndex =
         serde_json::from_str(text).context("解析 modrinth.index.json 失败")?;
     let loaders = [
@@ -196,7 +196,7 @@ fn parse_mrpack(text: &str) -> Result<(ModpackPreflight, Vec<ModpackFile>)> {
     }
     Ok((info, index.files))
 }
-fn parse_manifest(text: &str) -> Result<(ModpackPreflight, Manifest)> {
+fn parse_manifest(text: &str) -> Result<(ModpackMetadata, Manifest)> {
     let manifest: Manifest = serde_json::from_str(text).context("解析 manifest.json 失败")?;
     sanitize_rel_path(&manifest.overrides)?;
     // A primary flag does not make a second loader safe to ignore.
@@ -369,18 +369,62 @@ pub async fn prepare(
         project_id: version.project_id,
     })
 }
-pub async fn preflight(source: ContentSource, version_id: &str) -> Result<ModpackPreflight> {
-    Ok(prepare(source, version_id, None).await?.info)
+/// Browsing only uses provider metadata; downloading the archive belongs to installation.
+pub async fn metadata(source: ContentSource, version_id: &str) -> Result<ModpackMetadata> {
+    let version = super::get_version(source, version_id.to_string()).await?;
+    if let Some(reason) = &version.download_unavailable_reason {
+        bail!("{reason}");
+    }
+    metadata_from_tags(
+        &version.game_versions,
+        &version.loaders,
+        version.name.clone(),
+    )
+}
+
+fn metadata_from_tags(
+    games: &[String],
+    loaders: &[String],
+    name: String,
+) -> Result<ModpackMetadata> {
+    let mut games: Vec<_> = games
+        .iter()
+        .filter(|v| !v.trim().is_empty())
+        .cloned()
+        .collect();
+    games.sort();
+    games.dedup();
+    let mut loaders: Vec<_> = loaders.iter().map(|v| v.to_ascii_lowercase()).collect();
+    loaders.sort();
+    loaders.dedup();
+    if games.len() != 1 {
+        bail!("平台 API 未提供唯一的 Minecraft 版本，无法确定整合包环境");
+    }
+    if loaders.len() != 1 {
+        bail!("平台 API 未提供唯一的加载器类型，无法确定整合包环境");
+    }
+    let loader = loaders.remove(0);
+    if !matches!(loader.as_str(), "fabric" | "neoforge") {
+        bail!("暂不支持整合包加载器 {loader}，仅支持 Fabric / NeoForge");
+    }
+    Ok(ModpackMetadata {
+        mc_version: games.remove(0),
+        loader,
+        // Provider catalogue tags do not declare the exact runtime dependency.
+        loader_version: String::new(),
+        name,
+        warnings: vec![],
+    })
 }
 pub fn validate_selection(
-    info: &ModpackPreflight,
+    info: &ModpackMetadata,
     mc: &str,
     loader: Option<&crate::loader::LoaderRequest>,
 ) -> Result<()> {
     let req = loader.ok_or_else(|| anyhow!("整合包需要声明的精确加载器"))?;
     if mc != info.mc_version
         || req.kind.as_str() != info.loader
-        || req.version != info.loader_version
+        || (!req.version.is_empty() && req.version != info.loader_version)
         || req.with_fabric_api
     {
         bail!(
@@ -392,6 +436,20 @@ pub fn validate_selection(
     }
     Ok(())
 }
+/// An empty client version means the pack, rather than the catalogue's latest build, chooses it.
+pub fn resolve_loader(
+    info: &ModpackMetadata,
+    mc: &str,
+    requested: Option<&crate::loader::LoaderRequest>,
+) -> Result<crate::loader::LoaderRequest> {
+    validate_selection(info, mc, requested)?;
+    Ok(crate::loader::LoaderRequest {
+        kind: requested.unwrap().kind,
+        version: info.loader_version.clone(),
+        with_fabric_api: false,
+    })
+}
+
 async fn install_icon(game_dir: &Path, source: ContentSource, project_id: &str) -> Result<()> {
     let url = match source {
         ContentSource::Modrinth => modrinth::project_icon_url(project_id).await?,
@@ -569,6 +627,62 @@ fn extract_overrides(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn api_metadata_identifies_loader_without_an_archive_or_exact_version() {
+        for loader in ["fabric", "neoforge"] {
+            let metadata = metadata_from_tags(
+                &["1.21.1".into(), "1.21.1".into()],
+                &[loader.into(), loader.to_uppercase()],
+                "API pack".into(),
+            )
+            .unwrap();
+            assert_eq!(metadata.mc_version, "1.21.1");
+            assert_eq!(metadata.loader, loader);
+            assert!(metadata.loader_version.is_empty());
+            assert_eq!(metadata.name, "API pack");
+        }
+    }
+
+    #[test]
+    fn api_metadata_rejects_ambiguous_missing_and_unsupported_environments() {
+        let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (games, loaders) in [
+            (vec![], vec!["fabric"]),
+            (vec!["1.20.1", "1.21.1"], vec!["fabric"]),
+            (vec!["1.21.1"], vec![]),
+            (vec!["1.21.1"], vec!["fabric", "neoforge"]),
+            (vec!["1.21.1"], vec!["forge"]),
+        ] {
+            assert!(
+                metadata_from_tags(&strings(&games), &strings(&loaders), String::new()).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn installation_uses_exact_pack_loader_when_api_has_no_version() {
+        let info = loader_info(
+            "1.21.1".into(),
+            vec![("fabric".into(), "0.16.9".into())],
+            "pack".into(),
+        )
+        .unwrap();
+        let mut requested = crate::loader::LoaderRequest {
+            kind: crate::loader::LoaderKind::Fabric,
+            version: String::new(),
+            with_fabric_api: false,
+        };
+        let resolved = resolve_loader(&info, "1.21.1", Some(&requested)).unwrap();
+        assert_eq!(resolved.version, "0.16.9");
+        assert!(!resolved.with_fabric_api);
+        assert!(resolve_loader(&info, "1.20.1", Some(&requested)).is_err());
+        requested.kind = crate::loader::LoaderKind::NeoForge;
+        assert!(resolve_loader(&info, "1.21.1", Some(&requested)).is_err());
+        requested.kind = crate::loader::LoaderKind::Fabric;
+        requested.with_fabric_api = true;
+        assert!(resolve_loader(&info, "1.21.1", Some(&requested)).is_err());
+    }
+
     #[test]
     fn paths_reject_escape() {
         for p in [

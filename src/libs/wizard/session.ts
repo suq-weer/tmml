@@ -27,7 +27,7 @@ export interface WizardSession extends WizardDefinition {
   returnTo: string;
 }
 const key: InjectionKey<WizardSession> = Symbol("installation-session");
-// A single, one-use bridge while the content host hands a preflighted pack to /install.
+// A single, one-use bridge while the content host hands a API-resolved pack to /install.
 let handoff: { id: string; session: WizardSession } | null = null;
 export function handoffModpackSession(session: WizardSession, returnTo: string): void {
   session.returnTo = returnTo;

@@ -403,11 +403,11 @@ async fn run_install_with_loader(
     loader: Option<loader::LoaderRequest>,
     modpack: Option<content::ModpackRequest>,
 ) -> anyhow::Result<()> {
-    // Preflight before downloading/writing vanilla or loader files. Never trust
-    // catalogue tags or a client-selected latest loader for a modpack install.
+    // Resolve the pack's exact dependencies during installation, before writing vanilla files.
+    let mut loader = loader;
     let prepared = if let Some(req) = &modpack {
         let pack = content::modpack::prepare(req.source, &req.version_id, Some(cancel)).await?;
-        content::modpack::validate_selection(&pack.info, version_id, loader.as_ref())?;
+        loader = Some(content::modpack::resolve_loader(&pack.info, version_id, loader.as_ref())?);
         Some(pack)
     } else {
         None
@@ -550,11 +550,11 @@ async fn get_content_version(
 }
 
 #[tauri::command]
-async fn preflight_modpack(
+async fn get_modpack_metadata(
     source: content::ContentSource,
     version_id: String,
-) -> Result<content::modpack::ModpackPreflight, String> {
-    content::modpack::preflight(source, &version_id)
+) -> Result<content::modpack::ModpackMetadata, String> {
+    content::modpack::metadata(source, &version_id)
         .await
         .map_err(|e| format!("{e:#}"))
 }
@@ -953,7 +953,7 @@ pub fn run() {
             search_content,
             list_content_versions,
             get_content_version,
-            preflight_modpack,
+            get_modpack_metadata,
             resolve_content_dependencies,
             install_content,
             list_game_profiles,

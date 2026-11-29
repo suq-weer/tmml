@@ -24,7 +24,7 @@ async function advance() {
   const origin = route.fullPath;
   try {
     if (props.beforeNext && await props.beforeNext() === false) return;
-    // A guard may navigate itself (modpack preflight hands over to instance setup).
+    // A guard may navigate itself (modpack metadata hands over to instance setup).
     if (route.fullPath !== origin) return;
     const step = session.steps[index.value]!;
     if (!session.completedSteps.includes(step.path)) session.completedSteps.push(step.path);

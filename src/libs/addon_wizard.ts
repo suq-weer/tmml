@@ -146,7 +146,7 @@ export interface ModpackContext {
   mcVersion: string;
   /** 整合包使用的加载器（仅 fabric / neoforge 受支持） */
   loader: string;
-  /** 归档预检解析出的精确加载器版本，不得回退到最新版本 */
+  /** 平台 API 提供的精确加载器版本；缺省时在正式安装中读取包内清单，不回退到最新版 */
   loaderVersion: string;
 }
 

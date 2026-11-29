@@ -54,7 +54,7 @@ const queryLoader = computed(() => {
 const choice = computed<LoaderRequest | null>(() => {
   const pack = modpack.value;
   if (pack) {
-    if (!pack.loaderVersion || !SUPPORTED_LOADERS.some((l) => l.id === pack.loader)) return null;
+    if (!SUPPORTED_LOADERS.some((l) => l.id === pack.loader)) return null;
     return { kind: pack.loader as LoaderId, version: pack.loaderVersion, withFabricApi: false };
   }
   return session.loaderChoice;
@@ -84,7 +84,7 @@ const allowStart = computed(
   () =>
     !!version.value &&
     (!modpack.value || !!choice.value) &&
-    (!queryLoader.value || (!!choice.value && !!choice.value.version)),
+    (!!modpack.value || !queryLoader.value || (!!choice.value && !!choice.value.version)),
 );
 
 /** 一次提交用到的全部参数：重试时原样重放，保证与首次提交完全一致 */
@@ -100,10 +100,10 @@ interface InstallRequest {
 function build_request(): InstallRequest | null {
   if (!version.value) return null;
   if (modpack.value && !choice.value) {
-    pushNotification({ level: "warning", title: "整合包加载器信息缺失", message: "请返回整合包版本页重新预检" });
+    pushNotification({ level: "warning", title: "整合包加载器信息缺失", message: "请返回整合包版本页重新获取版本信息" });
     return null;
   }
-  if (queryLoader.value && (!choice.value || !choice.value.version)) {
+  if (!modpack.value && queryLoader.value && (!choice.value || !choice.value.version)) {
     pushNotification({
       level: "warning",
       title: "加载器信息不完整",
@@ -181,7 +181,7 @@ async function startTask(): Promise<boolean> {
           </div>
           <div v-if="loader" class="row">
             <span>加载器版本</span>
-            <b>{{ choice?.version }}</b>
+            <b>{{ choice?.version || "安装时按整合包清单确定" }}</b>
           </div>
           <div v-if="loader && choice?.withFabricApi" class="row">
             <span>Fabric API</span>

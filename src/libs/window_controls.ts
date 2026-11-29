@@ -53,20 +53,18 @@ export function use_window_maximized(): Ref<boolean> {
   onMounted(async () => {
     const window = getCurrentWindow();
     // Also cover Alt+F4 and window-manager close, not only our titlebar button.
-    let allowing_close = false;
     unlisten_close = await window.onCloseRequested(async (event) => {
-      if (allowing_close) return;
-      event.preventDefault();
       try {
         if (!(await useGlobalConfigStore().flush())) {
+          event.preventDefault();
           useNotificationStore().pushNotification({ level: "error", title: "尚未关闭窗口", message: "配置未保存，请修正输入或重试保存。" });
           return;
         }
-        allowing_close = true;
-        await window.close();
+        // Tauri awaits this handler, then destroys the window when close is allowed.
       } catch (error) {
-        allowing_close = false;
+        event.preventDefault();
         console.error("关闭窗口失败:", error);
+        useNotificationStore().pushNotification({ level: "error", title: "尚未关闭窗口", message: `保存配置失败：${String(error)}` });
       }
     });
     try {

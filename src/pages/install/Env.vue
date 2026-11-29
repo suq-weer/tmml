@@ -108,7 +108,7 @@ async function loadLoaderVersions(): Promise<void> {
     pickVersion.value = exact;
     withFabricApi.value = false;
     loadingVersions.value = false;
-    versionError.value = exact && kind ? "" : "整合包缺少受支持的精确加载器版本，请重新预检";
+    versionError.value = kind ? "" : "整合包缺少受支持的加载器类型，请重新获取版本信息";
     loaderVersions.value = exact && kind ? [{ version: exact, stable: true }] : [];
     commitChoice();
     return;
@@ -223,7 +223,7 @@ function onFabricApiToggle(e: Event): void {
 // 前进条件：选了加载器则必须等版本列表就绪并选中版本
 const allowNext = computed(() => {
   if (!version.value) return false;
-  if (modpack.value && (!loader.value || !modpack.value.loaderVersion)) return false;
+  if (modpack.value) return !!loader.value && !versionError.value;
   if (!loader.value) return true;
   return (
     !loadingVersions.value &&
@@ -300,7 +300,7 @@ const loaderHint = computed(() => {
             由整合包锁定：{{ loaderName || modpack.loader }}
           </p>
           <sub class="locked-desc">
-            严格使用归档声明的精确版本 {{ modpack.loaderVersion || "缺失，请重新预检" }}，不会选择最新版本
+            {{ modpack.loaderVersion ? `精确版本 ${modpack.loaderVersion}` : "精确版本将在正式安装时按整合包清单确定" }}
           </sub>
         </div>
       </div>
@@ -317,7 +317,7 @@ const loaderHint = computed(() => {
       </div>
     </section>
 
-    <section v-if="loader" class="chunk">
+    <section v-if="loader && !modpack" class="chunk">
       <mdui-card variant="outlined" class="picker-card float-hover-card">
         <div class="picker-head">
           <div>

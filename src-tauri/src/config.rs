@@ -34,7 +34,7 @@ pub enum BackgroundAnchor {
 
 /// 序列化统一采用 camelCase（与前端 `query_backend.ts` 及 `set_main_config` 入参
 /// `MainConfigUpdate` 对齐）；各字段保留原蛇形名作为 alias，兼容旧版 config.json。
-#[derive(serde::Deserialize, serde::Serialize, Debug, Clone)]
+#[derive(serde::Deserialize, serde::Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MainConfig {
     #[serde(alias = "accent_color")]
@@ -424,7 +424,7 @@ const WATCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250
 ///
 /// 监听的是**配置目录**而非单个文件：编辑器保存普遍采用「写临时文件 + rename 替换」，
 /// 盯单文件会失去监听；事件再按文件名过滤。本进程自身写入造成的回声通过
-/// 「文件内容与内存缓存是否一致」判定并忽略，因此不会形成事件环。
+/// 「解析后的配置与内存缓存是否一致」判定并忽略，因此不会形成事件环。
 pub fn spawn_watcher(app: AppHandle) {
     use notify::{RecursiveMode, Watcher};
 
@@ -438,12 +438,7 @@ pub fn spawn_watcher(app: AppHandle) {
         let Ok(event) = result else {
             return;
         };
-        let hit = event.paths.iter().any(|path| {
-            path.file_name()
-                .map(|name| name.to_string_lossy().eq_ignore_ascii_case("config.json"))
-                .unwrap_or(false)
-        });
-        if hit {
+        if is_config_change(&event) {
             let _ = tx.send(());
         }
     });
@@ -470,6 +465,17 @@ pub fn spawn_watcher(app: AppHandle) {
             reload_from_disk(&app).await;
         }
     });
+}
+
+/// Ignore access events: reading the file during reload must not queue another reload.
+fn is_config_change(event: &notify::Event) -> bool {
+    matches!(
+        event.kind,
+        notify::EventKind::Create(_) | notify::EventKind::Modify(_) | notify::EventKind::Remove(_)
+    ) && event.paths.iter().any(|path| {
+        path.file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("config.json"))
+    })
 }
 
 /// 读取磁盘配置；仅当与内存缓存不同才更新并广播
@@ -505,20 +511,64 @@ async fn apply_external_text(text: &str) -> Option<MainConfig> {
     };
 
     let mut guard = STATE.lock().await;
-    if !guard.loaded {
-        // 尚未加载：交给首次 get() 正常读取，避免与之竞态
+    apply_external_config(&mut guard, incoming)
+}
+
+fn apply_external_config(state: &mut ConfigState, incoming: MainConfig) -> Option<MainConfig> {
+    // Compare parsed values so whitespace, key order and legacy aliases do not count as edits.
+    if !state.loaded || state.config == incoming {
         return None;
     }
-    if serde_json::to_string_pretty(&guard.config).ok().as_deref() == Some(text) {
-        return None;
-    }
-    guard.config = incoming.clone();
+    state.config = incoming.clone();
     Some(incoming)
 }
 
 #[cfg(test)]
 mod source_tests {
     use super::*;
+    #[test]
+    fn config_reads_do_not_schedule_reload_but_writes_and_replacements_do() {
+        use notify::event::{
+            AccessKind, CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode,
+        };
+        use notify::{Event, EventKind};
+        let event = |kind, name: &str| Event::new(kind).add_path(name.into());
+        assert!(!is_config_change(&event(
+            EventKind::Access(AccessKind::Read),
+            "config.json"
+        )));
+        for kind in [
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            EventKind::Remove(RemoveKind::File),
+        ] {
+            assert!(is_config_change(&event(kind, "config.json")));
+            assert!(!is_config_change(&event(kind, ".config-temporary.tmp")));
+        }
+    }
+
+    #[test]
+    fn equivalent_external_config_is_ignored_and_real_change_is_applied_once() {
+        let mut state = ConfigState {
+            config: MainConfig::default(),
+            loaded: true,
+        };
+        let mut json = serde_json::to_value(&state.config).unwrap();
+        let object = json.as_object_mut().unwrap();
+        let accent = object.remove("accentColor").unwrap();
+        object.insert("accent_color".into(), accent);
+        let text = format!("{}\n", serde_json::to_string(&json).unwrap());
+        assert!(apply_external_config(&mut state, parse_config(&text).unwrap()).is_none());
+        let mut changed = state.config.clone();
+        changed.default_width += 100;
+        assert_eq!(
+            apply_external_config(&mut state, changed.clone()),
+            Some(changed.clone())
+        );
+        assert!(apply_external_config(&mut state, changed).is_none());
+    }
+
     #[test]
     fn failed_persistence_does_not_publish_candidate() {
         let mut config = MainConfig::default();
