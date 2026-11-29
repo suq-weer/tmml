@@ -20,7 +20,7 @@ import {
   save_main_config,
   refresh_download_source_capabilities,
 } from "./query_backend";
-import { useToastStore } from "./toast";
+import { useNotificationStore } from "./notifications";
 import { apply_appearance, MAX_BACKGROUND_BLUR } from "./appearance";
 
 export { MAX_BACKGROUND_BLUR };
@@ -394,7 +394,7 @@ const ALL_FIELDS: readonly FieldSpec[] = [
 
 const SAVE_DEBOUNCE_MS = 500;
 
-const { pushToast } = useToastStore();
+const { pushNotification } = useNotificationStore();
 
 const values = ref<GlobalConfigValues | null>(null);
 const loaded = ref(false);
@@ -618,7 +618,7 @@ function run_save(): Promise<boolean> {
       } catch (error) {
         dirty = true;
         status.value = "error";
-        pushToast({ level: "error", title: "保存全局配置失败", message: String(error) });
+        pushNotification({ level: "error", title: "保存全局配置失败", message: String(error) });
         if (pending_remote) {
           const remote = pending_remote;
           pending_remote = null;

@@ -8,6 +8,9 @@ use time::OffsetDateTime;
 
 use crate::appfile::dirs;
 
+/// 串行化启动注册与删除，避免实例通过启动预检后立即被删除。
+pub(crate) static LIFECYCLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 实例注册表条目（轻量索引），持久化于 .minecraft/tmml_instances.json
 ///
 /// 实例唯一标识 `id` 即其实例目录名（＝清洗后的实例名，如 `versions/<id>`），
@@ -228,6 +231,59 @@ pub fn update(
     Ok(info)
 }
 
+/// 删除已注册实例：只允许 versions 的直接子目录，拒绝符号链接和路径穿越。
+/// 先移入隔离目录并写注册表；注册表写入失败时还原目录。
+pub fn delete(instance_id: &str) -> Result<()> {
+    delete_at(instance_id, &dirs::dot_minecraft()?)
+}
+
+fn delete_at(instance_id: &str, root: &Path) -> Result<()> {
+    let registry_path = root.join("tmml_instances.json");
+    let mut registry: Vec<MinecraftInstance> =
+        serde_json::from_str(&fs::read_to_string(&registry_path)?)?;
+    let entry = registry
+        .iter()
+        .find(|i| i.id == instance_id)
+        .ok_or_else(|| anyhow!("实例 {} 不存在", instance_id))?;
+    let dir = dir_of_path(&entry.path)
+        .filter(|d| is_safe_dir_name(d))
+        .ok_or_else(|| anyhow!("实例目录不合法"))?;
+    let versions = root.join("versions");
+    let target = versions.join(&dir);
+    let metadata = match fs::symlink_metadata(&target) {
+        Ok(metadata) => Some(metadata),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut staged = None;
+    if let Some(metadata) = metadata {
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            bail!("实例目录不是普通目录，拒绝删除");
+        }
+        if target.canonicalize()?.parent() != Some(versions.canonicalize()?.as_path()) {
+            bail!("实例目录越界，拒绝删除");
+        }
+        let quarantine = versions.join(format!(
+            ".tmml-delete-{}",
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        fs::rename(&target, &quarantine).context("移动实例目录失败，请检查是否被占用")?;
+        staged = Some(quarantine);
+    }
+    registry.retain(|i| i.id != instance_id);
+    if let Err(error) = fs::write(&registry_path, serde_json::to_string_pretty(&registry)?) {
+        if let Some(ref quarantine) = staged {
+            fs::rename(quarantine, &target).context("保存注册表失败且实例目录还原失败")?;
+        }
+        return Err(error.into());
+    }
+    if let Some(quarantine) = staged {
+        fs::remove_dir_all(&quarantine)
+            .with_context(|| format!("实例已移除，但残留目录清理失败：{}", quarantine.display()))?;
+    }
+    Ok(())
+}
+
 /// 列出全部实例（注册表条目）
 pub fn list() -> Result<Vec<MinecraftInstance>> {
     load_registry()
@@ -415,5 +471,92 @@ fn merge_with_defaults(config: InstanceConfig, defaults: &InstanceConfig) -> Ins
         game_args: pick(config.game_args, &defaults.game_args),
         width: config.width.or(defaults.width),
         height: config.height.or(defaults.height),
+    }
+}
+
+#[cfg(test)]
+mod deletion_tests {
+    use super::*;
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new(path: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "tmml-delete-test-{}-{}",
+                std::process::id(),
+                OffsetDateTime::now_utc().unix_timestamp_nanos()
+            ));
+            fs::create_dir_all(root.join("versions/world/saves")).unwrap();
+            fs::create_dir_all(root.join("assets")).unwrap();
+            fs::write(root.join("versions/world/saves/level.dat"), "test world").unwrap();
+            fs::write(root.join("assets/shared"), "shared asset").unwrap();
+            let entries = vec![MinecraftInstance {
+                id: "world".into(),
+                name: "World".into(),
+                version_id: "1.21.1".into(),
+                path: path.into(),
+                created_at: String::new(),
+            }];
+            fs::write(
+                root.join("tmml_instances.json"),
+                serde_json::to_string(&entries).unwrap(),
+            )
+            .unwrap();
+            Self(root)
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn deletes_only_registered_instance_and_keeps_shared_assets() {
+        let fixture = Fixture::new("versions/world");
+        delete_at("world", &fixture.0).unwrap();
+        assert!(!fixture.0.join("versions/world").exists());
+        assert!(fixture.0.join("assets/shared").exists());
+        let registry: Vec<MinecraftInstance> = serde_json::from_str(
+            &fs::read_to_string(fixture.0.join("tmml_instances.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn rejects_traversal_and_unregistered_ids() {
+        for path in [
+            "versions/..",
+            "versions/../assets",
+            "versions/.",
+            "assets",
+            "versions/world/saves",
+            "versions/\\assets",
+        ] {
+            let fixture = Fixture::new(path);
+            assert!(delete_at("world", &fixture.0).is_err(), "{path}");
+            assert!(fixture.0.join("assets/shared").exists());
+            assert!(fixture.0.join("versions/world/saves/level.dat").exists());
+        }
+        let fixture = Fixture::new("versions/world");
+        assert!(delete_at("../assets", &fixture.0).is_err());
+    }
+
+    #[test]
+    fn removes_stale_registry_entry_if_directory_is_already_missing() {
+        let fixture = Fixture::new("versions/missing");
+        delete_at("world", &fixture.0).unwrap();
+        assert!(fixture.0.join("versions/world/saves/level.dat").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_instance_without_touching_target() {
+        let fixture = Fixture::new("versions/linked");
+        std::os::unix::fs::symlink(fixture.0.join("assets"), fixture.0.join("versions/linked"))
+            .unwrap();
+        assert!(delete_at("world", &fixture.0).is_err());
+        assert!(fixture.0.join("assets/shared").exists());
     }
 }

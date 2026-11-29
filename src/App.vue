@@ -1,15 +1,16 @@
 <script setup lang="ts">
 import { RouterView, useRouter } from "vue-router";
 import { computed, onMounted, ref, watch } from "vue";
-import ToastHost from "./components/ToastHost.vue";
-import RunningIslandHost from "./components/RunningIslandHost.vue";
-import { useToastStore } from "./libs/toast";
+import { useWidgetDrag } from "./libs/widget_drag";
+import WidgetDragHost from "./components/home/WidgetDragHost.vue";
+import IslandHost from "./components/IslandHost.vue";
+import { useNotificationStore } from "./libs/notifications";
 import {
   get_instance_icon,
   get_profile_avatar,
   useProfileStore,
 } from "./libs/profile";
-import { launch_backend } from "./libs/running";
+import { open_instance } from "./libs/running";
 import {
   trackRouteTransition,
   useRouteTransitionName,
@@ -27,7 +28,7 @@ import "@mdui/icons/notifications";
 import "@mdui/icons/group.js";
 import "@mdui/icons/checkroom.js";
 import "@mdui/icons/settings.js";
-import "@mdui/icons/play-circle.js";
+import "@mdui/icons/open-in-new.js";
 import "@mdui/icons/person-add-alt-1.js";
 import "@mdui/icons/minimize.js";
 import "@mdui/icons/crop-square.js";
@@ -35,7 +36,8 @@ import "@mdui/icons/filter-none.js";
 import "@mdui/icons/close.js";
 
 const router = useRouter();
-const { notifications, pushToast } = useToastStore();
+const { drag: widgetDrag } = useWidgetDrag();
+const { notifications, pushNotification } = useNotificationStore();
 const { current, lastLaunched, profiles, refresh } = useProfileStore();
 
 const unread_count = computed(() => notifications.value.filter(item => !item.read).length);
@@ -63,7 +65,7 @@ async function update_avatar() {
     avatar_src.value = data ?? MCIcon;
   } catch (e) {
     console.error("获取皮肤头像失败", e);
-    pushToast({
+    pushNotification({
       level: "error",
       title: "获取玩家 " + name + " 的皮肤头像失败",
     });
@@ -75,25 +77,22 @@ function push(route: string) {
   router.push(route);
 }
 
-function relaunch_last() {
+function open_last_instance() {
   const last = lastLaunched.value;
   if (!last) {
-    pushToast({
+    pushNotification({
       level: "warning",
-      title: "最近没有运行任何实例，请先在实例列表启动一个",
-      message: "注意：此 Toast 出现可能是一个未预料的现象",
+      title: "最近没有运行任何实例，请先打开实例 Island 并启动游戏",
+      message: "注意：此通知出现可能是一个未预料的现象",
     });
     return;
   }
-  launch_backend({
+  open_instance({
     id: last.dir,
     name: last.name,
     versionId: last.versionId,
     path: `versions/${last.dir}`,
     icon: instance_icon_src.value,
-  }).catch((e) => {
-    console.error("继续启动失败:", e);
-    pushToast({ level: "error", title: "启动失败", message: String(e) });
   });
 }
 
@@ -159,7 +158,7 @@ onMounted(async () => {
               </mdui-button>
               <mdui-button
                 @click="
-                  pushToast({ level: 'info', title: '皮肤更换功能敬请期待~' })
+                  pushNotification({ level: 'info', title: '皮肤更换功能敬请期待~' })
                 "
                 variant="elevated"
               >
@@ -190,14 +189,14 @@ onMounted(async () => {
                   {{ lastLaunched.name }} 继续
                 </div>
                 <div style="flex-grow: 1" />
-                <mdui-button @click="relaunch_last()" variant="elevated">
-                  <mdui-icon-play-circle slot="icon"></mdui-icon-play-circle>
-                  运行实例
+                <mdui-button @click="open_last_instance()" variant="elevated">
+                  <mdui-icon-open-in-new slot="icon"></mdui-icon-open-in-new>
+                  打开实例
                 </mdui-button>
               </div>
             </template>
             <template v-else>
-              最近没有运行任何实例，请先在实例列表启动一个
+              最近没有运行任何实例，请先打开实例 Island 并启动游戏
             </template>
           </sub>
         </mdui-card>
@@ -231,7 +230,7 @@ onMounted(async () => {
     <mdui-layout-main class="main-page">
       <div class="route">
         <RouterView v-slot="{ Component, route: viewRoute }">
-          <Transition :name="transitionName">
+          <Transition :name="transitionName" :css="!widgetDrag?.active">
             <component
               :is="Component"
               :key="viewRoute.matched[0]?.path ?? viewRoute.path"
@@ -241,8 +240,8 @@ onMounted(async () => {
       </div>
     </mdui-layout-main>
   </mdui-layout>
-  <ToastHost />
-  <RunningIslandHost />
+  <IslandHost />
+  <WidgetDragHost />
 </template>
 
 <style lang="css">

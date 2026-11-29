@@ -72,3 +72,8 @@ export function get_instance(instanceId: string) {
 export function update_instance(instanceId: string, name?: string, config?: InstanceConfig) {
     return invoke<InstanceInfo>('update_instance', { instanceId, name, config });
 }
+
+/** 删除实例目录与注册记录；共享游戏资源保留。 */
+export function delete_instance(instanceId: string) {
+    return invoke<void>('delete_instance', { instanceId });
+}

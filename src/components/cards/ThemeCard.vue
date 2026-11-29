@@ -14,7 +14,7 @@ import {
   type AppearanceScheme,
   type BackgroundAnchor,
 } from "../../libs/query_backend";
-import { useToastStore } from "../../libs/toast";
+import { useNotificationStore } from "../../libs/notifications";
 import "@mdui/icons/file-open.js";
 import "@mdui/icons/palette.js";
 
@@ -30,7 +30,7 @@ import "@mdui/icons/palette.js";
 type ImageSlot = "titlebar" | "body";
 
 const { values, update } = useGlobalConfigStore();
-const { pushToast } = useToastStore();
+const { pushNotification } = useNotificationStore();
 
 const scheme = computed<AppearanceScheme>(
   () => values.value?.appearanceScheme ?? "none",
@@ -135,10 +135,10 @@ async function pickImage(slot: ImageSlot): Promise<void> {
     if (typeof selected !== "string") return;
     const name = await import_background_image(selected);
     update(slot === "titlebar" ? { titlebarImage: name } : { bodyImage: name });
-    pushToast({ level: "success", title: "背景图已导入" });
+    pushNotification({ level: "success", title: "背景图已导入" });
   } catch (e) {
     console.error("导入背景图失败:", e);
-    pushToast({
+    pushNotification({
       level: "error",
       title: "导入背景图失败",
       message: String(e),

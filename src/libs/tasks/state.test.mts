@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { create_download_state, mergeDownloadProgress, mergeJdkProgress, ProgressBuffer } from './state';
-import type { DownloadProgressPayload, JdkToastState } from './state';
+import type { DownloadProgressPayload, JdkNotificationState } from './state';
 import { createListenerRegistry } from './listeners';
 
 const progress = (patch: Partial<DownloadProgressPayload> = {}): DownloadProgressPayload => ({
@@ -58,7 +58,7 @@ describe('task progress reduction', () => {
         expect(queue.size).toBe(0);
     });
     test('JDK phase finished is not task finished; extract cannot regress', () => {
-        const d: JdkToastState = {
+        const d: JdkNotificationState = {
             id: 'jdk-a', vendor: 'temurin', vendorLabel: 'Temurin', featureVersion: 21,
             phase: 'download', fileName: '', bytesDone: 0, bytesTotal: 0, speed: 0, finished: false,
         };

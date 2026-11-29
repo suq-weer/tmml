@@ -20,11 +20,11 @@ import {
 import { SUPPORTED_LOADERS, type LoaderId } from "../../libs/loader";
 import { useWizardSession } from "../../libs/wizard/session";
 import { neo_forge_supported } from "../../libs/mc_version";
-import { useToastStore } from "../../libs/toast";
+import { useNotificationStore } from "../../libs/notifications";
 
 const session = useWizardSession();
 const route = useRoute();
-const { pushToast } = useToastStore();
+const { pushNotification } = useNotificationStore();
 
 const LOADER_KEY = "loader";
 
@@ -100,11 +100,11 @@ interface InstallRequest {
 function build_request(): InstallRequest | null {
   if (!version.value) return null;
   if (modpack.value && !choice.value) {
-    pushToast({ level: "warning", title: "整合包加载器信息缺失", message: "请返回整合包版本页重新预检" });
+    pushNotification({ level: "warning", title: "整合包加载器信息缺失", message: "请返回整合包版本页重新预检" });
     return null;
   }
   if (queryLoader.value && (!choice.value || !choice.value.version)) {
-    pushToast({
+    pushNotification({
       level: "warning",
       title: "加载器信息不完整",
       message: "请回到「环境配置」步骤重新选择加载器版本",
@@ -133,7 +133,7 @@ async function startTask(): Promise<boolean> {
     session.taskId = await submitInstanceInstall(request);
     return true;
   } catch (error) {
-    pushToast({ level: "error", title: "提交下载任务失败", message: String(error) });
+    pushNotification({ level: "error", title: "提交下载任务失败", message: String(error) });
     return false;
   }
 }

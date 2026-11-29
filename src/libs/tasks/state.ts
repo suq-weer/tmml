@@ -1,4 +1,4 @@
-export type ToastLevel = 'info' | 'success' | 'warning' | 'error';
+export type NotificationLevel = 'info' | 'success' | 'warning' | 'error';
 
 export type DownloadPhase =
     | 'versionJson'
@@ -48,8 +48,8 @@ export const PHASE_LABELS: Record<DownloadPhase, string> = {
     modpackOverrides: '解压整合包资源',
 };
 
-export interface ToastPayload {
-    level: ToastLevel;
+export interface NotificationPayload {
+    level: NotificationLevel;
     title: string;
     message?: string;
     kind?: string;
@@ -82,7 +82,7 @@ export interface DownloadPhaseState {
     files: FileProgress[];
 }
 
-export interface DownloadToastState {
+export interface DownloadNotificationState {
     versionId: string;
     installId: string;
     /** 加载器类型（null 表示纯净原版），用于决定展示哪些加载器阶段 */
@@ -93,7 +93,7 @@ export interface DownloadToastState {
     contentKind: string | null;
     /** 是否为新实例应用整合包（决定是否展示整合包阶段） */
     isModpack: boolean;
-    level: ToastLevel;
+    level: NotificationLevel;
     title: string;
     message?: string;
     finished: boolean;
@@ -106,12 +106,12 @@ export interface DownloadToastState {
     phases: Record<DownloadPhase, DownloadPhaseState>;
 }
 
-export interface ToastItem extends ToastPayload {
+export interface NotificationItem extends NotificationPayload {
     id: number;
     timestamp: number;
-    download?: DownloadToastState;
+    download?: DownloadNotificationState;
     /** JDK 下载进度（与 Minecraft 下载相互独立） */
-    jdk?: JdkToastState;
+    jdk?: JdkNotificationState;
     /**
      * 该次任务失败后可用于「恢复任务」的重试动作。
      *
@@ -155,7 +155,7 @@ export interface DownloadProgressPayload {
 /** JDK 下载阶段：download 为下载归档，extract 为解压安装 */
 export type JdkPhase = 'download' | 'extract';
 
-export interface JdkToastState {
+export interface JdkNotificationState {
     /** 与后端取消请求共用的下载标识 */
     id: string;
     vendor: string;
@@ -205,7 +205,7 @@ function empty_phase(phase: DownloadPhase): DownloadPhaseState {
     return { phase, doneFiles: 0, totalFiles: 0, finished: false, reusedFiles: 0, files: [] };
 }
 
-export function create_download_state(payload: ToastPayload): DownloadToastState {
+export function create_download_state(payload: NotificationPayload): DownloadNotificationState {
     const phases = {} as Record<DownloadPhase, DownloadPhaseState>;
     for (const p of ALL_PHASES) phases[p] = empty_phase(p);
     return {
@@ -231,7 +231,7 @@ export function create_download_state(payload: ToastPayload): DownloadToastState
 
 
 /** A terminal task never accepts progress; a finished phase never reopens. */
-export function mergeDownloadProgress(d: DownloadToastState, p: DownloadProgressPayload): void {
+export function mergeDownloadProgress(d: DownloadNotificationState, p: DownloadProgressPayload): void {
     if (d.finished || !d.phases[p.phase]) return;
     const ps = d.phases[p.phase];
     if (ps.finished) return;
@@ -268,7 +268,7 @@ export function mergeDownloadProgress(d: DownloadToastState, p: DownloadProgress
     d.speed = p.speed;
 }
 
-export function mergeJdkProgress(state: JdkToastState, p: JdkProgressPayload): void {
+export function mergeJdkProgress(state: JdkNotificationState, p: JdkProgressPayload): void {
     if (state.finished || (state.phase === 'extract' && p.phase !== 'extract')) return;
     const nextPhase = p.phase === 'extract' ? 'extract' : 'download';
     const advancing = nextPhase !== state.phase;
@@ -280,7 +280,7 @@ export function mergeJdkProgress(state: JdkToastState, p: JdkProgressPayload): v
     // `finished` closes download/extract, not the task itself.
 }
 
-export function isTaskActive(item: ToastItem): boolean {
+export function isTaskActive(item: NotificationItem): boolean {
     return !!(item.download && !item.download.finished || item.jdk && !item.jdk.finished);
 }
 

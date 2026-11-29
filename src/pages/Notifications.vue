@@ -6,15 +6,15 @@ import "@mdui/icons/error--outlined.js";
 import "@mdui/icons/close.js";
 import "@mdui/icons/arrow-back.js";
 import "@mdui/icons/refresh.js";
-import DownloadToastDetail from "../components/DownloadToastDetail.vue";
-import JdkToastDetail from "../components/JdkToastDetail.vue";
-import { can_retry, isTaskActive, ToastLevel, useToastStore } from "../libs/toast";
+import DownloadNotificationDetail from "../components/DownloadNotificationDetail.vue";
+import JdkNotificationDetail from "../components/JdkNotificationDetail.vue";
+import { can_retry, isTaskActive, NotificationLevel, useNotificationStore } from "../libs/notifications";
 
 import { useRoute } from "vue-router";
 import { computed, nextTick, watch } from "vue";
 const route = useRoute();
 const { notifications, removeNotification, retry_download, markAllRead } =
-  useToastStore();
+  useNotificationStore();
 
 const selectedTask = computed(() => typeof route.query.task === 'string' ? route.query.task : '');
 const groups = computed(() => [
@@ -31,7 +31,7 @@ watch([selectedTask, () => notifications.value.map(n => n.id).join(',')], async 
   target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
 }, { immediate: true, flush: 'post' });
 
-function level_icon(level: ToastLevel): string {
+function level_icon(level: NotificationLevel): string {
   switch (level) {
     case "success":
       return "check-circle--outlined";
@@ -44,7 +44,7 @@ function level_icon(level: ToastLevel): string {
   }
 }
 
-function level_color(level: ToastLevel): string {
+function level_color(level: NotificationLevel): string {
   switch (level) {
     case "warning":
       return "rgb(var(--mdui-color-tertiary))";
@@ -93,8 +93,8 @@ function fmt_time(ts: number): string {
         ></component>
         <div class="item-text">
           <p class="item-title">{{ n.title }}</p>
-          <download-toast-detail v-if="n.download" :state="n.download" />
-          <jdk-toast-detail v-else-if="n.jdk" :state="n.jdk" :level="n.level" />
+          <download-notification-detail v-if="n.download" :state="n.download" />
+          <jdk-notification-detail v-else-if="n.jdk" :state="n.jdk" :level="n.level" />
           <p v-else-if="n.message" class="item-message">{{ n.message }}</p>
           <p v-if="n.cancelError" class="cancel-error" role="alert">取消失败：{{ n.cancelError }}</p>
           <sub v-if="n.cancelling" role="status">正在请求取消，等待任务结束…</sub>

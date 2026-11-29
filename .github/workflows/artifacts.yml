@@ -49,3 +49,34 @@ jobs:
         with:
           uploadWorkflowArtifacts: true
           args: ${{ matrix.args }}
+
+      - name: build Arch Linux package (ubuntu only)
+        if: matrix.platform == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          pkg_dir="$GITHUB_WORKSPACE/src-tauri/target/release/bundle/pkg"
+          mkdir -p "$pkg_dir"
+          cp packaging/archlinux/PKGBUILD "$pkg_dir/PKGBUILD"
+          cp src-tauri/target/release/bundle/deb/*.deb "$pkg_dir/too-many-minecraft-launcher.deb"
+          docker run --rm \
+            --volume "$pkg_dir:/build" \
+            --workdir /build \
+            archlinux:base-devel \
+            bash -euc '
+              useradd --create-home builder
+              chown -R builder:builder /build
+              runuser -u builder -- bash -euc "
+                makepkg --geninteg >> PKGBUILD
+                PKGEXT=.pkg.tar.zst makepkg --nodeps --noconfirm
+              "
+            '
+
+      - name: upload Arch Linux package (ubuntu only)
+        if: matrix.platform == 'ubuntu-22.04'
+        uses: actions/upload-artifact@v4
+        with:
+          name: too-many-minecraft-launcher-linux-x86_64-pkg
+          path: |
+            src-tauri/target/release/bundle/pkg/*.pkg.tar.zst
+            src-tauri/target/release/bundle/pkg/PKGBUILD
+          if-no-files-found: error

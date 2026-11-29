@@ -1,12 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
-import { ensureTaskListenersReady, useToastStore } from "./toast";
+import { ensureTaskListenersReady, useNotificationStore } from "./notifications";
 
 /**
  * JDK / JRE 运行时管理：本机扫描与从 OpenJDK 供应商下载。
  *
  * 后端命令：`list_local_javas` / `download_jdk` / `cancel_jdk_download` / `delete_managed_jdk`。
  * 下载进度与结果走独立的 `jdk-download-progress` / `jdk-download-finished` 事件
- * （由 ToastHost 消费），因此这里只负责发起与「是否成功」的收敛。
+ * （由 IslandHost 消费），因此这里只负责发起与「是否成功」的收敛。
  */
 
 export type JdkVendorId =
@@ -101,7 +101,7 @@ export function delete_managed_jdk(javaPath: string): Promise<void> {
   return invoke<void>("delete_managed_jdk", { javaPath });
 }
 
-const { beginJdkDownload, finishJdkDownload } = useToastStore();
+const { beginJdkDownload, finishJdkDownload } = useNotificationStore();
 
 const vendor_label = (id: JdkVendorId): string =>
   JDK_VENDORS.find((v) => v.id === id)?.label ?? id;

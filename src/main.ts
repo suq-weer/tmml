@@ -1,4 +1,5 @@
 import { createApp } from "vue";
+import { isTauri } from "@tauri-apps/api/core";
 import App from "./App.vue";
 import "./assets/main.css";
 import "mdui/mdui.css";
@@ -12,6 +13,8 @@ import { INSTALL_SUBMITTED_PATH } from "./libs/install_wizard";
 import Notifications from "./pages/Notifications.vue";
 import ProfileManagement from "./pages/ProfileManagement.vue";
 import Home from "./pages/Home.vue";
+import HomeWidgetSizes from "./pages/HomeWidgetSizes.vue";
+import HomeWidgets from "./pages/HomeWidgets.vue";
 import Download from "./pages/Download.vue";
 import Content from "./pages/download/Content.vue";
 import Game from "./pages/download/Game.vue";
@@ -36,13 +39,12 @@ import { SETTINGS_DEFAULT_PATH } from "./libs/settings_sections";
 import { bootstrap_accent } from "./libs/global_config";
 import { bootstrap_appearance } from "./libs/appearance";
 
-// 初始化日志系统
-interceptConsole({ preserveOriginal: true });
-
-// 初始化强调色：跟随系统时应用系统色并写回配置，同时订阅配置/系统色变更事件
-bootstrap_accent();
-// 初始化全局外观方案（背景图 / 透明窗口），并订阅配置变更实时生效
-bootstrap_appearance();
+// 仅桌面后端可用时接管日志；浏览器预览中 IPC 错误会被再次记录，形成日志循环。
+if (isTauri()) {
+  interceptConsole({ preserveOriginal: true });
+  bootstrap_accent();
+  bootstrap_appearance();
+}
 // 自动深色切换
 const mode = useDark({
   selector: "html",
@@ -57,6 +59,8 @@ const router = createRouter({
   history: createMemoryHistory(),
   routes: [
     { path: "/", component: Home },
+    { path: "/home/widgets", component: HomeWidgets },
+    { path: "/home/widgets/:kind", component: HomeWidgetSizes },
     {
       path: "/download",
       component: Download,

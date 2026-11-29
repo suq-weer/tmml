@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import "@mdui/icons/question-mark.js";
 import { onBeforeUnmount, onMounted, ref } from "vue";
+import HomeWidget from '../home/HomeWidget.vue';
+import type { WidgetSize } from '../../libs/home_widgets';
+withDefaults(defineProps<{ size?: WidgetSize; draggable?: boolean }>(), { size: 'default', draggable: false });
 import { QUIZ } from "../../libs/content/dyn";
 
 const text = ref("");
@@ -8,10 +11,9 @@ const lastText = ref("");
 let timer: number | undefined;
 
 const randomText = () => {
-  let next: string;
-  do {
-    next = QUIZ[Math.floor(Math.random() * QUIZ.length)];
-  } while (next === lastText.value);
+  const candidates = QUIZ.filter(item => item !== lastText.value);
+  const pool = candidates.length ? candidates : QUIZ;
+  const next = pool[Math.floor(Math.random() * pool.length)] ?? '暂无小知识';
 
   lastText.value = next;
   if (timer !== undefined) window.clearInterval(timer);
@@ -33,56 +35,18 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <mdui-card variant="outlined" class="float-hover-card">
-    <div class="card-head">
-      <mdui-icon-question-mark class="card-icon"></mdui-icon-question-mark>
-      <div class="card-title">你知道吗？</div>
-      <div style="flex-grow: 1" />
-      <mdui-button @click="randomText">换一个</mdui-button>
-    </div>
-    <mdui-divider></mdui-divider>
+  <HomeWidget title="你知道吗？" icon="question-mark" :draggable="draggable">
+    <template #actions><mdui-button @click="randomText">换一个</mdui-button></template>
     <div class="quiz-card">
       <p class="quiz-text">{{ text }}</p>
     </div>
-  </mdui-card>
+  </HomeWidget>
 </template>
 
 <style scoped>
-.card-head {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 16px;
-}
-
-.card-icon {
-  font-size: 28px;
-  color: rgb(var(--mdui-color-primary));
-}
-
-.card-title {
-  font-weight: 800;
-}
-
-.card-sub {
-  font-size: 13px;
-  color: rgb(var(--mdui-color-on-surface-variant));
-}
-
-.card-body {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  padding: 16px;
-}
-
-.card-body.flush {
-  padding: 4px;
-}
-
 .quiz-text {
   display: block;
-  margin: 1rem;
+  margin: 0;
   min-height: 2rem;
   font-weight: 800;
 }

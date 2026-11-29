@@ -42,7 +42,7 @@ function harness() {
     if (name === '@tauri-apps/api/event') return { listen: async () => () => {} };
     if (name === './form_schema') return schema.exports;
     if (name === './query_backend') return backend;
-    if (name === './toast') return { useToastStore: () => ({ pushToast() {} }) };
+    if (name === './notifications') return { useNotificationStore: () => ({ pushNotification() {} }) };
     if (name === './appearance') return { apply_appearance: async () => {}, MAX_BACKGROUND_BLUR: 64 };
     throw new Error(name);
   };

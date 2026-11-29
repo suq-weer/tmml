@@ -1,6 +1,6 @@
 import { create_instance, type InstanceConfig, type LoaderRequest } from "../instance";
 import { install_content, type ContentKind, type InstallFile, type ModpackRequest } from "../content";
-import { ensureTaskListenersReady, register_retry, useToastStore } from "../toast";
+import { ensureTaskListenersReady, register_retry, useNotificationStore } from "../notifications";
 
 export interface InstanceInstallRequest {
   versionId: string;
@@ -29,7 +29,7 @@ function retryWithFeedback(run: () => Promise<string>): () => Promise<void> {
   return async () => {
     try { await run(); }
     catch (error) {
-      useToastStore().pushToast({ level: "error", title: "重新提交任务失败", message: String(error) });
+      useNotificationStore().pushNotification({ level: "error", title: "重新提交任务失败", message: String(error) });
       throw error;
     }
   };
