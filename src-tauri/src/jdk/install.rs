@@ -1,6 +1,6 @@
 //! JDK 的下载、解压、落盘与取消。
 //!
-//! - 落盘位置：`<config_dir>/jdk/<vendor>-<major>/`，临时文件在 `<config_dir>/jdk/.tmp/<id>/`；
+//! - 落盘位置：`<config_dir>/jdk/<vendor>-<major>/`，临时文件在 `.tmp` 下的独立目录；
 //! - 下载为单文件流式写盘，支持断点续传与取消，进度按约 150ms 节流上报；
 //! - 解压 Windows 用 `zip`、Linux 用 `flate2 + tar`，两者均拒绝路径穿越；
 //! - 解压后必须定位到 `bin/java`（Windows 为 `bin/java.exe`）才算成功。
@@ -15,21 +15,16 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, LazyLock,
     },
-    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
-use futures_util::{lock::Mutex, StreamExt};
-use sha1::{Digest, Sha1};
+use futures_util::lock::Mutex;
 use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::{
-    appfile::dirs,
-    downloader::core::{part_path, HTTP_CLIENT},
-};
+use crate::appfile::dirs;
 
 use super::{
+    download::{check_cancelled, download_file},
     platform::{current_arch, current_os},
     providers::resolve_package,
     JdkArchiveKind, JdkVendor,
@@ -37,9 +32,6 @@ use super::{
 
 pub const JDK_PROGRESS_EVENT: &str = "jdk-download-progress";
 pub const JDK_FINISHED_EVENT: &str = "jdk-download-finished";
-
-/// 进度上报节流间隔
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 
 // | 事件载荷 |
 
@@ -142,109 +134,6 @@ fn java_bin_name() -> &'static str {
     } else {
         "java"
     }
-}
-
-async fn hash_existing(path: &Path, hasher: &mut Sha1) -> Result<()> {
-    let mut file = tokio::fs::File::open(path).await?;
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(())
-}
-
-/// 流式下载到 `dest`：支持断点续传（`Range`）、取消、以及可选的 SHA-1 校验。
-///
-/// 落盘契约与 `downloader::core` 一致：先写 `<dest>.tmml-part`，校验通过后再原子改名。
-async fn download_file<F: FnMut(u64, u64, u64)>(
-    url: &str,
-    dest: &Path,
-    expected_sha1: Option<&str>,
-    cancel: &AtomicBool,
-    mut on_progress: F,
-) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let tmp = part_path(dest);
-    let existing = tokio::fs::metadata(&tmp)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
-
-    let mut request = HTTP_CLIENT.get(url);
-    if existing > 0 {
-        request = request.header(reqwest::header::RANGE, format!("bytes={}-", existing));
-    }
-    let response = request
-        .send()
-        .await
-        .with_context(|| format!("请求失败: {}", url))?;
-    let status = response.status();
-    let resume = existing > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT;
-    if !resume && !status.is_success() {
-        bail!("HTTP {} {}", status, url);
-    }
-    if !resume && existing > 0 {
-        // 服务端不支持续传：丢弃旧分片重下
-        let _ = tokio::fs::remove_file(&tmp).await;
-    }
-
-    let skip = if resume { existing } else { 0 };
-    let total = response.content_length().unwrap_or(0) + skip;
-
-    let mut hasher = Sha1::new();
-    let mut file = if resume {
-        hash_existing(&tmp, &mut hasher).await?;
-        tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(&tmp)
-            .await?
-    } else {
-        tokio::fs::File::create(&tmp).await?
-    };
-
-    let mut stream = response.bytes_stream();
-    let mut written = skip;
-    let mut last_emit = Instant::now();
-    let mut bytes_since_emit = 0u64;
-    while let Some(chunk) = stream.next().await {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            bail!("下载已取消");
-        }
-        let chunk = chunk?;
-        hasher.update(&chunk);
-        file.write_all(&chunk).await?;
-        written += chunk.len() as u64;
-        bytes_since_emit += chunk.len() as u64;
-
-        if last_emit.elapsed() >= PROGRESS_INTERVAL {
-            let speed =
-                (bytes_since_emit as f64 / last_emit.elapsed().as_secs_f64()).round() as u64;
-            on_progress(written, total, speed);
-            last_emit = Instant::now();
-            bytes_since_emit = 0;
-        }
-    }
-    file.flush().await?;
-    drop(file);
-
-    if let Some(expected) = expected_sha1 {
-        let digest = format!("{:x}", hasher.finalize());
-        if !digest.eq_ignore_ascii_case(expected) {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            bail!("SHA-1 校验失败（期望 {}，实际 {}）", expected, digest);
-        }
-    }
-
-    tokio::fs::rename(&tmp, dest).await?;
-    on_progress(written, total.max(written), 0);
-    Ok(())
 }
 
 // | 解压 |
@@ -367,6 +256,7 @@ async fn run_install(
     feature_version: u32,
     cancel: &AtomicBool,
 ) -> Result<String> {
+    check_cancelled(cancel)?;
     let os = current_os()?;
     let arch = current_arch()?;
     let package = resolve_package(vendor, feature_version, os, arch).await?;
@@ -380,9 +270,12 @@ async fn run_install(
     );
 
     let root = dirs::jdk_root()?;
-    let tmp_root = root.join(".tmp").join(id);
-    let _ = tokio::fs::remove_dir_all(&tmp_root).await;
-    tokio::fs::create_dir_all(&tmp_root).await?;
+    let staging = root.join(".tmp");
+    tokio::fs::create_dir_all(&staging).await?;
+    let temp = tempfile::Builder::new()
+        .prefix("jdk-")
+        .tempdir_in(staging)?;
+    let tmp_root = temp.path();
 
     let archive_path = tmp_root.join(&package.file_name);
     download_file(
@@ -405,6 +298,7 @@ async fn run_install(
         },
     )
     .await?;
+    check_cancelled(cancel)?;
 
     emit_progress(
         app,
@@ -428,6 +322,7 @@ async fn run_install(
     })
     .await
     .context("解压任务异常终止")??;
+    check_cancelled(cancel)?;
 
     let home = locate_java_home(&extract_dir)
         .ok_or_else(|| anyhow!("解压后未找到 bin/{}，归档结构可能已变化", java_bin_name()))?;
@@ -450,7 +345,6 @@ async fn run_install(
         bail!("安装后未找到可执行文件 {}", java_bin.display());
     }
 
-    let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     tracing::info!("JDK 安装完成: {}", java_bin.display());
     Ok(java_bin.display().to_string())
 }

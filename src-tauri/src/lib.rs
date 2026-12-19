@@ -2,6 +2,8 @@
 
 pub mod appearance;
 pub mod appfile;
+mod auth_microsoft;
+mod auth_yggdrasil;
 pub mod config;
 pub mod content;
 pub mod downloader;
@@ -12,6 +14,7 @@ pub mod launcher;
 pub mod loader;
 pub mod platform;
 pub mod profile;
+mod profile_auth;
 pub mod runtime;
 pub mod secrets;
 pub mod skin;
@@ -407,7 +410,11 @@ async fn run_install_with_loader(
     let mut loader = loader;
     let prepared = if let Some(req) = &modpack {
         let pack = content::modpack::prepare(req.source, &req.version_id, Some(cancel)).await?;
-        loader = Some(content::modpack::resolve_loader(&pack.info, version_id, loader.as_ref())?);
+        loader = Some(content::modpack::resolve_loader(
+            &pack.info,
+            version_id,
+            loader.as_ref(),
+        )?);
         Some(pack)
     } else {
         None
@@ -669,13 +676,127 @@ async fn list_game_profiles() -> Result<Vec<profile::GameProfile>, String> {
     profile::list().map_err(|e| e.to_string())
 }
 
-/// 创建游戏档案（目前仅实现离线登录，其它登录方式留入口）
 #[tauri::command]
-async fn create_game_profile(
-    auth_type: String,
-    username: Option<String>,
+async fn create_offline_profile(
+    username: String,
+    skin_data: Option<String>,
+    skin_model: Option<String>,
 ) -> Result<profile::GameProfile, String> {
-    profile::create(&auth_type, username.as_deref()).map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        profile::create_offline(&username, skin_data.as_deref(), skin_model.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preview_offline_skin(username: String) -> Result<skin::SkinPreview, String> {
+    skin::preview_offline(username.trim())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preview_authenticated_skin(
+    flow_id: String,
+    uuid: String,
+) -> Result<profile_auth::SkinPreview, String> {
+    profile_auth::preview_authenticated(&flow_id, &uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn begin_microsoft_login(flow_id: String) -> Result<auth_microsoft::DeviceCode, String> {
+    profile_auth::begin_microsoft(flow_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn wait_microsoft_login(flow_id: String) -> Result<profile_auth::Player, String> {
+    profile_auth::wait_microsoft(&flow_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cancel_profile_login(flow_id: String) -> Result<(), String> {
+    profile_auth::cancel(&flow_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn create_authenticated_profile(
+    flow_id: String,
+    uuid: String,
+) -> Result<profile::GameProfile, String> {
+    profile_auth::commit(flow_id, uuid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SkinProviderView {
+    #[serde(flatten)]
+    provider: auth_yggdrasil::Provider,
+    in_use: bool,
+}
+
+#[tauri::command]
+async fn list_skin_providers() -> Result<Vec<SkinProviderView>, String> {
+    let used = referenced_skin_providers().map_err(|e| e.to_string())?;
+    Ok(auth_yggdrasil::list()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|provider| SkinProviderView {
+            in_use: used.contains(&provider.id),
+            provider,
+        })
+        .collect())
+}
+
+fn referenced_skin_providers() -> anyhow::Result<std::collections::HashSet<String>> {
+    Ok(profile::list()?
+        .into_iter()
+        .filter_map(|p| p.provider_id)
+        .collect())
+}
+
+#[tauri::command]
+async fn add_skin_provider(
+    name: String,
+    api_url: String,
+    description: Option<String>,
+) -> Result<auth_yggdrasil::Provider, String> {
+    auth_yggdrasil::add(name, api_url, description)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn probe_skin_providers() -> Result<Vec<auth_yggdrasil::ProviderStatus>, String> {
+    auth_yggdrasil::probe().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_skin_providers(ids: Vec<String>) -> Result<(), String> {
+    let _guard = profile::lock_writes().map_err(|e| e.to_string())?;
+    let used = referenced_skin_providers().map_err(|e| e.to_string())?;
+    auth_yggdrasil::remove(ids, &used).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn authenticate_skin_provider(
+    flow_id: String,
+    provider_id: String,
+    account: String,
+    password: String,
+) -> Result<Vec<profile_auth::Player>, String> {
+    profile_auth::authenticate_ygg(&flow_id, &provider_id, &account, &password)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// 删除游戏档案（若为默认/当前档案则同步清空）
@@ -692,7 +813,18 @@ async fn get_current_profile() -> Result<Option<profile::GameProfile>, String> {
 
 /// 获取玩家皮肤的脸部头像（Base64 data URL），查不到皮肤/玩家时返回 null
 #[tauri::command]
-async fn get_profile_avatar(username: String) -> Result<Option<String>, String> {
+async fn get_profile_avatar(
+    username: String,
+    profile_id: Option<String>,
+) -> Result<Option<String>, String> {
+    if let Some(profile_id) = profile_id {
+        let profile = profile::get(&profile_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "游戏档案不存在".to_owned())?;
+        return profile::get_avatar(&profile)
+            .await
+            .map_err(|e| e.to_string());
+    }
     skin::get_profile_avatar(&username)
         .await
         .map_err(|e| e.to_string())
@@ -931,6 +1063,12 @@ pub fn run() {
                     tracing::warn!("初始化当前游戏档案失败: {}", e);
                 }
             });
+            tauri::async_runtime::spawn(async {
+                // Populate the cache opportunistically without delaying startup or listing providers.
+                if let Err(error) = auth_yggdrasil::refresh_icons(false).await {
+                    tracing::debug!(%error, "更新皮肤站图标缓存失败");
+                }
+            });
             // 配置文件双向同步：外部修改 → 重载并广播；系统强调色变化 → 跟随写入并广播
             config::spawn_watcher(app.handle().clone());
             theme::spawn_system_accent_watcher(app.handle().clone());
@@ -957,7 +1095,18 @@ pub fn run() {
             resolve_content_dependencies,
             install_content,
             list_game_profiles,
-            create_game_profile,
+            create_offline_profile,
+            preview_offline_skin,
+            preview_authenticated_skin,
+            begin_microsoft_login,
+            wait_microsoft_login,
+            cancel_profile_login,
+            create_authenticated_profile,
+            list_skin_providers,
+            add_skin_provider,
+            probe_skin_providers,
+            delete_skin_providers,
+            authenticate_skin_provider,
             delete_game_profile,
             get_current_profile,
             set_default_profile,

@@ -53,23 +53,23 @@ const current_profile_name = computed(
 
 const instance_icon_src = ref(MCIcon);
 const avatar_src = ref(SteveIcon);
+let avatarRequest = 0;
 
 async function update_avatar() {
-  const name = current.value?.name;
-  if (!name) {
-    avatar_src.value = SteveIcon;
-    return;
-  }
+  const request = ++avatarRequest;
+  const profile = current.value;
+  avatar_src.value = SteveIcon;
+  if (!profile) return;
   try {
-    const data = await get_profile_avatar(name);
-    avatar_src.value = data ?? MCIcon;
+    const data = await get_profile_avatar(profile.name, profile.id);
+    if (request === avatarRequest) avatar_src.value = data ?? SteveIcon;
   } catch (e) {
+    if (request !== avatarRequest) return;
     console.error("获取皮肤头像失败", e);
     pushNotification({
       level: "error",
-      title: "获取玩家 " + name + " 的皮肤头像失败",
+      title: "获取玩家 " + profile.name + " 的皮肤头像失败",
     });
-    avatar_src.value = SteveIcon;
   }
 }
 

@@ -9,6 +9,7 @@
 //! 仅支持 Windows 与 Linux（项目不出 macOS 构建）。Red Hat 的二进制归档需登录开发者账号、
 //! 无可拼接的稳定地址，故不支持；华为云镜像内容停留在 2021 年，亦不纳入。
 
+mod download;
 pub mod install;
 pub mod platform;
 pub mod providers;

@@ -6,8 +6,10 @@
 //! 进程退出后发出 `mc-session-state`（exited/error）。前端据此把 Island 置为「已停止」。
 
 pub mod command;
+pub mod authlib;
 pub mod logfmt;
 pub mod natives;
+pub mod redact;
 
 use std::{
     collections::HashMap,
@@ -21,23 +23,26 @@ use std::{
     thread,
 };
 
+use anyhow::{bail, Context, Result};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, PtySize};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
 use crate::{
     appfile::dirs,
+    auth_yggdrasil,
     config::MainConfig,
     downloader::deserializer::VersionContent,
     instance::{self, InstanceConfig},
     java,
-    profile::{self, GameProfile},
+    profile::{self, AuthType, GameProfile, LaunchAuth},
     runtime,
 };
 
 use self::{
-    command::{build_final_command, LaunchCommand, LaunchContext, LaunchPaths},
+    command::{build_final_command, LaunchAuthRef, LaunchCommand, LaunchContext, LaunchPaths},
     natives::{extract_natives, resolve_native_tasks},
+    redact::Redactor,
 };
 
 pub const SESSION_STATE_EVENT: &str = "mc-session-state";
@@ -201,7 +206,7 @@ pub async fn launch_minecraft(app: AppHandle, instance_id: String) -> Result<Lau
         serde_json::from_slice(&raw).map_err(|e| format!("解析 <version>.json 失败: {}", e))?;
 
     let profile = profile::get_current().await.ok_or_else(|| {
-        "尚未选择游戏档案，请先在「游戏档案管理」创建并选择一个离线档案".to_string()
+        "尚未选择游戏档案，请先在「游戏档案管理」创建并选择一个游戏档案".to_string()
     })?;
 
     let config = info.config.clone();
@@ -296,6 +301,162 @@ fn dir_name_of(info: &instance::InstanceInfo) -> String {
         .unwrap_or_else(|| info.version_id.clone())
 }
 
+// | 启动认证 |
+
+/// 准备好的启动认证参数。不派生 `Debug`：访问令牌、XUID、应用 ID 只用于构造命令，
+/// 展示与日志一律经过 [`Redactor`] 脱敏。
+struct PreparedAuth {
+    player_name: String,
+    /// 无符号紧凑 32 位 hex（`Uuid::simple()`），供 `--uuid` 使用
+    uuid: String,
+    access_token: String,
+    /// `legacy`（离线）/ `msa`（微软正版）/ `mojang`（皮肤站，authlib-injector 会改成 msa）
+    user_type: &'static str,
+    xuid: String,
+    /// 微软 Entra 应用（客户端）ID，与 XUID 不是同一个值
+    client_id: String,
+    user_properties: &'static str,
+    kind: &'static str,
+    /// 皮肤站：`-javaagent:<jar>=<api root>`、`-Dauthlibinjector.yggdrasil.prefetched=<b64>`
+    extra_jvm_args: Vec<String>,
+    /// 皮肤站 API Root（已校验 HTTPS、无 userinfo/query/fragment），其它登录方式为 None
+    ygg_api_url: Option<String>,
+    /// 需要从所有输出中脱敏的值
+    sensitive_values: Vec<String>,
+    /// 离线档案启用了仅在启动器展示的自定义皮肤
+    offline_custom_skin: bool,
+    /// 本次启动已配置并通过校验的 authlib-injector
+    injector_ready: bool,
+}
+
+/// 日志里的系统消息统一走这里，保证任何一条输出都先脱敏。
+fn log_system(app: &AppHandle, sid: u64, redactor: &Redactor, text: impl Into<String>) {
+    emit_log(app, sid, redactor.redact(&text.into()), "system");
+}
+
+fn require_credential(raw: String, message: &'static str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("{message}");
+    }
+    if trimmed.chars().any(char::is_control) {
+        bail!("登录凭证包含非法字符，请重新登录");
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn normalized_player_uuid(raw: &str) -> Result<String> {
+    let parsed = uuid::Uuid::parse_str(raw.trim())
+        .context("游戏档案的玩家 UUID 无效，请重新创建或登录该档案")?;
+    Ok(parsed.simple().to_string())
+}
+
+fn normalized_player_name(profile: &GameProfile) -> Result<String> {
+    let primary = profile.name.trim();
+    let name = if primary.is_empty() {
+        profile.username.as_deref().unwrap_or("").trim()
+    } else {
+        primary
+    };
+    if name.is_empty() {
+        bail!("游戏档案缺少玩家名，请重新创建或登录该档案");
+    }
+    if name.chars().any(char::is_control) {
+        bail!("游戏档案的玩家名包含非法字符");
+    }
+    Ok(name.to_owned())
+}
+
+/// 根据档案与 `profile::launch_auth` 的结果生成标准启动参数。
+///
+/// 注意：这里不访问网络，便于单元测试覆盖三种登录方式的参数；皮肤站所需的
+/// authlib-injector 与元数据预获取在 [`prepare_launch_auth`] 中完成。
+fn build_auth_core(profile: &GameProfile, launch: LaunchAuth) -> Result<PreparedAuth> {
+    let player_name = normalized_player_name(profile)?;
+    let uuid = normalized_player_uuid(&profile.uuid)?;
+    let mut sensitive_values: Vec<String> = Vec::new();
+
+    let (access_token, user_type, xuid, client_id, ygg_api_url, kind) = match &profile.auth_type {
+        AuthType::Offline => {
+            // 离线启动固定使用占位令牌 "0"、userType legacy，不携带 XUID / 应用 ID。
+            ("0".to_string(), "legacy", String::new(), String::new(), None, "离线")
+        }
+        AuthType::Microsoft => {
+            let token =
+                require_credential(launch.access_token, "微软登录未返回访问令牌，请重新登录")?;
+            // Minecraft accepts an empty XUID; the Minecraft XSTS relying party can omit xid.
+            let xuid = launch.xuid.unwrap_or_default();
+            let client_id = require_credential(
+                launch.client_id.unwrap_or_default(),
+                "微软登录未返回应用 ID，请重新登录",
+            )?;
+            sensitive_values.push(token.clone());
+            sensitive_values.push(xuid.clone());
+            sensitive_values.push(client_id.clone());
+            (token, "msa", xuid, client_id, None, "微软正版")
+        }
+        AuthType::AuthlibInjector => {
+            let token =
+                require_credential(launch.access_token, "皮肤站登录未返回访问令牌，请重新登录")?;
+            let api_url = authlib::validate_ygg_api_url(launch.ygg_api_url.as_deref().unwrap_or(""))?;
+            sensitive_values.push(token.clone());
+            (token, "mojang", String::new(), String::new(), Some(api_url), "皮肤站外置登录")
+        }
+    };
+
+    Ok(PreparedAuth {
+        player_name,
+        uuid,
+        access_token,
+        user_type,
+        xuid,
+        client_id,
+        user_properties: "{}",
+        kind,
+        extra_jvm_args: Vec::new(),
+        ygg_api_url,
+        sensitive_values,
+        offline_custom_skin: profile.auth_type == AuthType::Offline && profile.custom_skin,
+        injector_ready: false,
+    })
+}
+
+/// 校验凭证并准备启动所需的全部认证材料：
+/// - 离线/微软：只做令牌校验与标准化；
+/// - 皮肤站：校验 API Root、确保 authlib-injector 固定构件通过完整性校验并缓存、
+///   预获取皮肤站元数据并校验后生成 `-javaagent` 与 `-D...prefetched` 参数。
+async fn prepare_launch_auth(profile: &GameProfile) -> Result<PreparedAuth> {
+    let launch = profile::launch_auth(profile)
+        .await
+        .context("获取登录凭证失败")?;
+    let mut auth = build_auth_core(profile, launch)?;
+
+    if profile.auth_type == AuthType::AuthlibInjector {
+        let api_url = auth
+            .ygg_api_url
+            .clone()
+            .context("皮肤站档案缺少验证服务器地址，请重新登录")?;
+        let jar = authlib::ensure_available()
+            .await
+            .context("准备 authlib-injector 失败")?;
+        let prefetched = auth_yggdrasil::prefetch_metadata(&api_url)
+            .await
+            .context("获取皮肤站元数据失败，请确认皮肤站可访问后重试")?;
+        authlib::validate_prefetched_metadata(&prefetched)
+            .context("皮肤站元数据校验失败")?;
+        let agent = authlib::javaagent_arg(&jar, &api_url)?;
+        auth.extra_jvm_args = vec![
+            agent,
+            format!("-Dauthlibinjector.yggdrasil.prefetched={prefetched}"),
+        ];
+        // prefetched 不是凭据，但不应该原样出现在日志里（体积大且可能被误复制）。
+        auth.sensitive_values.push(prefetched);
+        auth.injector_ready = true;
+    }
+
+    Ok(auth)
+}
+
 // | 会话主流程 |
 
 fn run_session(app: AppHandle, bundle: SessionBundle) {
@@ -317,14 +478,24 @@ fn run_session(app: AppHandle, bundle: SessionBundle) {
 
 fn run_session_inner(app: &AppHandle, b: &SessionBundle) {
     let sid = b.session_id;
-    let mut syslog = |text: String| emit_log(app, sid, text, "system");
+    let initial_redactor = Redactor::default();
 
     emit_state(app, sid, "launching", None, None, None);
-    syslog(format!("[启动] {} · {}", b.instance_name, b.content.id));
-    syslog(format!("[目录] {}", b.game_dir.display()));
+    log_system(
+        app,
+        sid,
+        &initial_redactor,
+        format!("[启动] {} · {}", b.instance_name, b.content.id),
+    );
+    log_system(
+        app,
+        sid,
+        &initial_redactor,
+        format!("[目录] {}", b.game_dir.display()),
+    );
 
     if b.cancel.load(Ordering::Relaxed) {
-        syslog("[系统] 启动已取消".to_string());
+        log_system(app, sid, &initial_redactor, "[系统] 启动已取消");
         emit_state(
             app,
             sid,
@@ -337,9 +508,11 @@ fn run_session_inner(app: &AppHandle, b: &SessionBundle) {
     }
 
     // 1. Java 预检
-    if let Err(e) = preflight_java(app, b, &mut syslog) {
-        syslog(format!("[错误] {}", e));
-        emit_state(app, sid, "error", None, None, Some(e.to_string()));
+    if let Err(e) =
+        preflight_java(app, b, &mut |text| log_system(app, sid, &initial_redactor, text))
+    {
+        log_system(app, sid, &initial_redactor, format!("[错误] {}", e));
+        emit_state(app, sid, "error", None, None, Some(e));
         return;
     }
 
@@ -347,7 +520,12 @@ fn run_session_inner(app: &AppHandle, b: &SessionBundle) {
     let tasks = resolve_native_tasks(&b.content, &b.libraries_root);
     if !tasks.is_empty() {
         if b.natives_dir.exists() {
-            syslog(format!("[原生库] 已就绪：{}", b.natives_dir.display()));
+            log_system(
+                app,
+                sid,
+                &initial_redactor,
+                format!("[原生库] 已就绪：{}", b.natives_dir.display()),
+            );
         } else {
             let missing: Vec<String> = tasks
                 .iter()
@@ -360,35 +538,45 @@ fn run_session_inner(app: &AppHandle, b: &SessionBundle) {
                     missing.len(),
                     missing.join("\n  - ")
                 );
-                syslog(format!("[错误] {}", msg));
+                log_system(app, sid, &initial_redactor, format!("[错误] {}", msg));
                 emit_state(app, sid, "error", None, None, Some(msg));
                 return;
             }
-            syslog(format!(
-                "[原生库] 共 {} 个依赖待解压 → {}",
-                tasks.len(),
-                b.natives_dir.display()
-            ));
+            log_system(
+                app,
+                sid,
+                &initial_redactor,
+                format!(
+                    "[原生库] 共 {} 个依赖待解压 → {}",
+                    tasks.len(),
+                    b.natives_dir.display()
+                ),
+            );
             match extract_natives(&tasks, &b.natives_dir) {
                 Ok((_, lines)) => {
                     for line in lines {
-                        syslog(line);
+                        log_system(app, sid, &initial_redactor, line);
                     }
                 }
                 Err(e) => {
                     let msg = format!("解压原生依赖失败: {}", e);
-                    syslog(format!("[错误] {}", msg));
+                    log_system(app, sid, &initial_redactor, format!("[错误] {}", msg));
                     emit_state(app, sid, "error", None, None, Some(msg));
                     return;
                 }
             }
         }
     } else {
-        syslog("[原生库] 该版本没有需要解压的原生依赖".to_string());
+        log_system(
+            app,
+            sid,
+            &initial_redactor,
+            "[原生库] 该版本没有需要解压的原生依赖",
+        );
     }
 
     if b.cancel.load(Ordering::Relaxed) {
-        syslog("[系统] 启动已取消".to_string());
+        log_system(app, sid, &initial_redactor, "[系统] 启动已取消");
         emit_state(
             app,
             sid,
@@ -400,7 +588,68 @@ fn run_session_inner(app: &AppHandle, b: &SessionBundle) {
         return;
     }
 
-    // 3. 生成最终启动命令
+    // 3. 登录认证：刷新/确认凭证；皮肤站额外准备 authlib-injector 与元数据预获取
+    log_system(
+        app,
+        sid,
+        &initial_redactor,
+        "[认证] 正在校验登录状态并准备启动参数…",
+    );
+    let auth = match tauri::async_runtime::block_on(prepare_launch_auth(&b.profile)) {
+        Ok(auth) => auth,
+        Err(e) => {
+            let msg = format!("[错误] 准备启动认证失败：{:#}", e);
+            let msg = initial_redactor.redact(&msg);
+            log_system(app, sid, &initial_redactor, msg.clone());
+            emit_state(app, sid, "error", None, None, Some(msg));
+            return;
+        }
+    };
+    // 从这里开始的所有输出（系统日志、游戏输出、错误/退出状态）都要按已知敏感值脱敏。
+    let redactor = Redactor::new(&auth.sensitive_values);
+    log_system(
+        app,
+        sid,
+        &redactor,
+        format!(
+            "[认证] {} · 玩家 {} · UUID {}",
+            auth.kind, auth.player_name, auth.uuid
+        ),
+    );
+    if auth.offline_custom_skin {
+        log_system(
+            app,
+            sid,
+            &redactor,
+            "[提示] 该离线档案的自定义皮肤仅在启动器内展示；原版 Minecraft 不会读取本地皮肤文件，游戏内将显示默认皮肤。",
+        );
+    }
+    if auth.injector_ready {
+        log_system(
+            app,
+            sid,
+            &redactor,
+            format!(
+                "[认证注入] authlib-injector {} 已通过完整性校验并配置 javaagent；皮肤站元数据已预获取。",
+                authlib::AUTHLIB_VERSION
+            ),
+        );
+    }
+
+    if b.cancel.load(Ordering::Relaxed) {
+        log_system(app, sid, &redactor, "[系统] 启动已取消");
+        emit_state(
+            app,
+            sid,
+            "exited",
+            None,
+            None,
+            Some("已停止（启动被取消）".to_string()),
+        );
+        return;
+    }
+
+    // 4. 生成最终启动命令
     let paths = LaunchPaths {
         game_dir: b.game_dir.clone(),
         natives_dir: b.natives_dir.clone(),
@@ -409,11 +658,21 @@ fn run_session_inner(app: &AppHandle, b: &SessionBundle) {
         log_config_path: b.log_config_path.clone(),
         client_jar: b.client_jar.clone(),
     };
+    let auth_ref = LaunchAuthRef {
+        player_name: &auth.player_name,
+        uuid: &auth.uuid,
+        access_token: &auth.access_token,
+        user_type: auth.user_type,
+        xuid: &auth.xuid,
+        client_id: &auth.client_id,
+        user_properties: auth.user_properties,
+        extra_jvm_args: auth.extra_jvm_args.clone(),
+    };
     let ctx = LaunchContext {
         content: &b.content,
         paths: &paths,
         config: &b.config,
-        profile: &b.profile,
+        auth: &auth_ref,
         java_bin: &b.java_bin,
         launcher_name: LAUNCHER_NAME,
         launcher_version: env!("CARGO_PKG_VERSION"),
@@ -421,19 +680,20 @@ fn run_session_inner(app: &AppHandle, b: &SessionBundle) {
     let command = match build_final_command(&ctx) {
         Ok(cmd) => cmd,
         Err(e) => {
-            let msg = format!("生成启动命令失败: {}", e);
-            syslog(format!("[错误] {}", msg));
+            let msg = redactor.redact(&format!("生成启动命令失败: {}", e));
+            log_system(app, sid, &redactor, format!("[错误] {}", msg));
             emit_state(app, sid, "error", None, None, Some(msg));
             return;
         }
     };
     for warning in &command.warnings {
-        syslog(format!("[提示] {}", warning));
+        log_system(app, sid, &redactor, format!("[提示] {}", warning));
     }
-    syslog(format!("[命令] {}", command.display));
+    // command.display 已逐参数脱敏；再走一遍 redactor 作为纵深防御。
+    log_system(app, sid, &redactor, format!("[命令] {}", command.display));
 
-    // 4. PTY 拉起 Minecraft 并持续转发日志
-    spawn_and_run(app, b, command);
+    // 5. PTY 拉起 Minecraft 并持续转发游戏日志（同样经过脱敏）
+    spawn_and_run(app, b, command, redactor);
 }
 
 /// 启动前的 Java 兼容性检查。
@@ -544,9 +804,9 @@ fn emit_toast(app: &AppHandle, level: &str, title: &str, message: String) {
     }
 }
 
-fn spawn_and_run(app: &AppHandle, b: &SessionBundle, command: LaunchCommand) {
+fn spawn_and_run(app: &AppHandle, b: &SessionBundle, command: LaunchCommand, redactor: Redactor) {
     let sid = b.session_id;
-    let syslog = |text: String| emit_log(app, sid, text, "system");
+    let syslog = |text: String| emit_log(app, sid, redactor.redact(&text), "system");
 
     let pty_system = native_pty_system();
     let pair = match pty_system.openpty(PtySize {
@@ -557,7 +817,7 @@ fn spawn_and_run(app: &AppHandle, b: &SessionBundle, command: LaunchCommand) {
     }) {
         Ok(pair) => pair,
         Err(e) => {
-            let msg = format!("创建伪终端失败: {}", e);
+            let msg = redactor.redact(&format!("创建伪终端失败: {}", e));
             syslog(format!("[错误] {}", msg));
             emit_state(app, sid, "error", None, None, Some(msg));
             return;
@@ -574,7 +834,7 @@ fn spawn_and_run(app: &AppHandle, b: &SessionBundle, command: LaunchCommand) {
     let mut child = match slave.spawn_command(cb) {
         Ok(child) => child,
         Err(e) => {
-            let msg = format!("启动 Minecraft 进程失败: {}", e);
+            let msg = redactor.redact(&format!("启动 Minecraft 进程失败: {}", e));
             syslog(format!("[错误] {}", msg));
             emit_state(app, sid, "error", None, None, Some(msg));
             return;
@@ -619,9 +879,10 @@ fn spawn_and_run(app: &AppHandle, b: &SessionBundle, command: LaunchCommand) {
     let runtime_too_old = Arc::new(AtomicBool::new(false));
     let reader_app = app.clone();
     let reader_flag = runtime_too_old.clone();
+    let reader_redactor = redactor.clone();
     let _ = thread::Builder::new()
         .name(format!("mc-session-reader-{}", sid))
-        .spawn(move || run_pty_reader(reader_app, sid, master, reader_flag));
+        .spawn(move || run_pty_reader(reader_app, sid, master, reader_flag, reader_redactor));
 
     // 回收进程（期间后台线程仍在转发游戏日志；用户停止/进程退出都会让 wait 返回）
     let wait_result = child.wait();
@@ -657,6 +918,8 @@ fn spawn_and_run(app: &AppHandle, b: &SessionBundle, command: LaunchCommand) {
         }
         Err(e) => (Some(-1), format!("等待 Minecraft 退出失败: {}", e)),
     };
+    // 进程退出消息也统一脱敏，避免任何异常文本（如带令牌的报错）进入状态事件。
+    let message = redactor.redact(&message);
     syslog(format!("[进程] {}", message));
     if incompatible {
         emit_toast(app, "error", "Java 版本不兼容", message.clone());
@@ -674,6 +937,7 @@ fn run_pty_reader(
     sid: u64,
     master: Box<dyn portable_pty::MasterPty + Send>,
     runtime_too_old: Arc<AtomicBool>,
+    redactor: Redactor,
 ) {
     let mut stream = match master.try_clone_reader() {
         Ok(r) => r,
@@ -683,6 +947,9 @@ fn run_pty_reader(
         }
     };
     let mut on_line = |line: String| {
+        // 游戏 stdout/stderr 同样可能包含启动参数、访问令牌或 authlib-injector 调试输出，
+        // 转发到前端前必须逐行脱敏（不改变 ANSI/日志结构，仅替换敏感值）。
+        let line = redactor.redact(&line);
         if looks_like_runtime_too_old(&line) && !runtime_too_old.swap(true, Ordering::Relaxed) {
             tracing::warn!(session_id = sid, "检测到 Java 运行时版本不兼容的报错");
         }
@@ -800,7 +1067,220 @@ fn emit_plain_lines(bytes: &[u8], emit: &mut dyn FnMut(String)) {
 
 #[cfg(test)]
 mod tests {
-    use super::{looks_like_runtime_too_old, OutAssembler};
+    use super::{
+        build_auth_core, looks_like_runtime_too_old, prepare_launch_auth, AuthType, GameProfile,
+        LaunchAuth, OutAssembler,
+    };
+    use crate::launcher::redact::Redactor;
+
+    fn test_profile(auth_type: AuthType, uuid: &str, custom_skin: bool) -> GameProfile {
+        GameProfile {
+            id: "0b6f1d9a-4a1e-4d6f-9d1e-111111111111".to_string(),
+            name: "Steve".to_string(),
+            auth_type,
+            username: Some("Steve".to_string()),
+            uuid: uuid.to_string(),
+            provider_id: None,
+            skin_url: None,
+            skin_model: None,
+            custom_skin,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn offline_auth_uses_legacy_uuid_without_dashes_and_zero_token() {
+        // 旧离线档案可能保存带横线的记录 UUID；启动时仍需转为无横线形式。
+        let profile = test_profile(AuthType::Offline, "b50ad385-829d-3141-a216-7e7d7539ba7f", true);
+        let auth = build_auth_core(
+            &profile,
+            LaunchAuth {
+                access_token: "ignored".to_string(),
+                xuid: None,
+                client_id: None,
+                ygg_api_url: None,
+            },
+        )
+        .expect("离线认证应成功");
+        assert_eq!(auth.player_name, "Steve");
+        assert_eq!(auth.uuid, "b50ad385829d3141a2167e7d7539ba7f");
+        assert_eq!(auth.access_token, "0"); // 固定占位令牌 "0"
+        assert_eq!(auth.user_type, "legacy");
+        assert_eq!(auth.xuid, "");
+        assert_eq!(auth.client_id, "");
+        assert_eq!(auth.user_properties, "{}");
+        assert!(auth.offline_custom_skin, "离线自定义皮肤应触发游戏内不生效提示");
+        assert!(auth.extra_jvm_args.is_empty());
+        assert!(!auth.injector_ready);
+        // "0" 是占位符，不会进入按值替换列表，避免破坏日志里的普通数字
+        assert!(auth.sensitive_values.is_empty());
+    }
+
+    #[test]
+    fn offline_auth_without_custom_skin_skips_skin_notice() {
+        let profile = test_profile(AuthType::Offline, "b50ad385829d3141a2167e7d7539ba7f", false);
+        let auth = build_auth_core(
+            &profile,
+            LaunchAuth {
+                access_token: "0".to_string(),
+                xuid: None,
+                client_id: None,
+                ygg_api_url: None,
+            },
+        )
+        .unwrap();
+        assert!(!auth.offline_custom_skin);
+    }
+
+    #[test]
+    fn microsoft_auth_maps_token_xuid_and_entra_client_id_separately() {
+        let profile = test_profile(
+            AuthType::Microsoft,
+            "8f3d5c0a-1b2e-4f67-89ab-cdef01234567",
+            false,
+        );
+        let auth = build_auth_core(
+            &profile,
+            LaunchAuth {
+                access_token: "mc-access-token-123456".to_string(),
+                xuid: Some("2535412345678901".to_string()),
+                client_id: Some("67882ea7-e6bf-478a-801b-eba00e704672".to_string()),
+                ygg_api_url: None,
+            },
+        )
+        .expect("微软认证参数应齐全");
+        assert_eq!(auth.uuid, "8f3d5c0a1b2e4f6789abcdef01234567");
+        assert_eq!(auth.access_token, "mc-access-token-123456");
+        assert_eq!(auth.user_type, "msa");
+        assert_eq!(auth.xuid, "2535412345678901");
+        assert_eq!(auth.client_id, "67882ea7-e6bf-478a-801b-eba00e704672");
+        assert_ne!(auth.xuid, auth.client_id);
+        assert_eq!(auth.user_properties, "{}");
+        assert!(!auth.injector_ready);
+        assert!(!auth.offline_custom_skin);
+        let redactor = Redactor::new(&auth.sensitive_values);
+        for secret in [
+            "mc-access-token-123456",
+            "2535412345678901",
+            "67882ea7-e6bf-478a-801b-eba00e704672",
+        ] {
+            assert!(!redactor.redact(secret).contains(secret));
+        }
+    }
+
+    #[test]
+    fn microsoft_auth_rejects_missing_credentials() {
+        let profile = test_profile(
+            AuthType::Microsoft,
+            "8f3d5c0a1b2e4f6789abcdef01234567",
+            false,
+        );
+        let base = |token: &str, xuid: Option<&str>, client: Option<&str>| LaunchAuth {
+            access_token: token.to_string(),
+            xuid: xuid.map(str::to_string),
+            client_id: client.map(str::to_string),
+            ygg_api_url: None,
+        };
+        assert!(build_auth_core(&profile, base("mc-token-123", Some("2535412345678901"), Some("app-id-1234"))).is_ok());
+        assert!(build_auth_core(&profile, base("", Some("2535412345678901"), Some("app-id-1234"))).is_err());
+        assert!(build_auth_core(&profile, base("mc-token-123", Some("2535412345678901"), None)).is_err());
+    }
+
+    #[test]
+    fn yggdrasil_auth_uses_mojang_user_type_and_validates_api_url() {
+        let mut profile = test_profile(
+            AuthType::AuthlibInjector,
+            "01234567-89ab-cdef-0123-456789abcdef",
+            false,
+        );
+        profile.provider_id = Some("builtin".to_string());
+        let launch = LaunchAuth {
+            access_token: "ygg-access-token-abc".to_string(),
+            xuid: None,
+            client_id: None,
+            ygg_api_url: Some("https://littleskin.cn/api/yggdrasil/".to_string()),
+        };
+        let auth = build_auth_core(&profile, launch).expect("皮肤站认证应成功");
+        assert_eq!(auth.user_type, "mojang");
+        assert_eq!(auth.xuid, "");
+        assert_eq!(auth.client_id, "");
+        assert_eq!(auth.access_token, "ygg-access-token-abc");
+        assert_eq!(auth.uuid, "0123456789abcdef0123456789abcdef");
+        assert_eq!(
+            auth.ygg_api_url.as_deref(),
+            Some("https://littleskin.cn/api/yggdrasil/")
+        );
+        // 仅 prepare_launch_auth 阶段才会写入 javaagent / prefetched
+        assert!(auth.extra_jvm_args.is_empty());
+        assert!(!auth.injector_ready);
+
+        for bad_url in [
+            "",
+            "http://littleskin.cn/api/yggdrasil/",
+            "https://user:pass@littleskin.cn/api/yggdrasil/",
+            "https://littleskin.cn/api/yggdrasil/?x=1",
+            "https://littleskin.cn/api/yggdrasil/#frag",
+        ] {
+            let launch = LaunchAuth {
+                access_token: "ygg-access-token-abc".to_string(),
+                xuid: None,
+                client_id: None,
+                ygg_api_url: Some(bad_url.to_string()),
+            };
+            assert!(
+                build_auth_core(&profile, launch).is_err(),
+                "应拒绝不安全的皮肤站地址: {bad_url}"
+            );
+        }
+
+        let launch = LaunchAuth {
+            access_token: "".to_string(),
+            xuid: None,
+            client_id: None,
+            ygg_api_url: Some("https://littleskin.cn/api/yggdrasil/".to_string()),
+        };
+        assert!(build_auth_core(&profile, launch).is_err());
+    }
+
+    #[test]
+    fn microsoft_auth_allows_missing_optional_xuid() {
+        let profile = test_profile(AuthType::Microsoft, "b50ad385829d3141a2167e7d7539ba7f", false);
+        let launch = LaunchAuth {
+            access_token: "minecraft-token".into(),
+            xuid: None,
+            client_id: Some("entra-client-id".into()),
+            ygg_api_url: None,
+        };
+        let auth = build_auth_core(&profile, launch).unwrap();
+        assert_eq!(auth.user_type, "msa");
+        assert!(auth.xuid.is_empty());
+    }
+
+    #[test]
+    fn invalid_profile_uuid_is_rejected() {
+        let profile = test_profile(AuthType::Offline, "not-a-uuid", false);
+        let launch = LaunchAuth {
+            access_token: "0".to_string(),
+            xuid: None,
+            client_id: None,
+            ygg_api_url: None,
+        };
+        let error = build_auth_core(&profile, launch).err().expect("无效 UUID 应报错");
+        assert!(error.to_string().contains("UUID"), "{error}");
+    }
+
+    #[test]
+    fn prepare_offline_auth_is_network_free_and_marks_custom_skin() {
+        let profile = test_profile(AuthType::Offline, "b50ad385829d3141a2167e7d7539ba7f", true);
+        let auth = tauri::async_runtime::block_on(prepare_launch_auth(&profile))
+            .expect("离线认证不需要网络");
+        assert_eq!(auth.access_token, "0");
+        assert_eq!(auth.user_type, "legacy");
+        assert!(auth.extra_jvm_args.is_empty());
+        assert!(!auth.injector_ready);
+        assert!(auth.offline_custom_skin);
+        assert!(auth.sensitive_values.is_empty());
+    }
 
     #[test]
     fn detects_runtime_too_old_markers() {

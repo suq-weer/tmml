@@ -1,113 +1,294 @@
-use std::{fs, path::PathBuf, sync::LazyLock};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex as StdMutex, MutexGuard},
+};
 
 use anyhow::{anyhow, bail, Context, Result};
-use futures_util::lock::Mutex;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use md5::{Digest, Md5};
 use time::OffsetDateTime;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::{appfile::dirs, config::MainConfig};
+use crate::{appfile::dirs, auth_microsoft, auth_yggdrasil, config::MainConfig, skin};
 
-/// 游戏档案登录方式（离线已实现；其余为未来预留入口）
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AuthType {
     Offline,
     Microsoft,
+    #[serde(rename = "authlib-injector")]
     AuthlibInjector,
 }
 
-impl AuthType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            AuthType::Offline => "offline",
-            AuthType::Microsoft => "microsoft",
-            AuthType::AuthlibInjector => "authlib-injector",
-        }
-    }
-}
-
-/// 游戏档案：对应一个准备在游戏里启动的玩家账号
+/// Only non-secret player metadata is persisted in the profile document or sent to the UI.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct GameProfile {
+    /// Launcher record key. It is independent of the UUID passed to the game.
     pub id: String,
-    /// 显示名（离线登录下即玩家名）
     pub name: String,
     pub auth_type: AuthType,
-    /// 离线登录的玩家名；其它登录方式下的账号标识
-    #[serde(default)]
     pub username: Option<String>,
-    /// 其它登录方式的扩展数据（如正版 XSTS 令牌、皮肤站 base url 等，供未来使用）
+    pub uuid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_data: Option<serde_json::Value>,
-    #[serde(rename = "createdAt")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin_model: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub custom_skin: bool,
     pub created_at: String,
 }
 
-/// 当前激活的游戏档案（启动时自动切换到默认档案）
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Credential {
+    Microsoft {
+        refresh_token: String,
+    },
+    Yggdrasil {
+        access_token: String,
+        client_token: String,
+    },
+}
+
+// Deliberately not Debug: a launch token must not be included in logs.
+pub struct LaunchAuth {
+    pub access_token: String,
+    pub xuid: Option<String>,
+    pub client_id: Option<String>,
+    pub ygg_api_url: Option<String>,
+}
+
 static CURRENT_PROFILE: LazyLock<Mutex<Option<GameProfile>>> = LazyLock::new(|| Mutex::new(None));
+static PROFILE_WRITE: StdMutex<()> = StdMutex::new(());
+static LAUNCH_REFRESH: Mutex<()> = Mutex::const_new(());
+
+pub(crate) fn lock_writes() -> Result<MutexGuard<'static, ()>> {
+    PROFILE_WRITE
+        .lock()
+        .map_err(|_| anyhow!("游戏档案存储锁不可用"))
+}
 
 fn profiles_file() -> Result<PathBuf> {
     Ok(dirs::dot_minecraft()?.join("tmml_profiles.json"))
 }
 
 fn load() -> Result<Vec<GameProfile>> {
-    let path = profiles_file()?;
-    if !path.exists() {
-        return Ok(Vec::new());
+    match fs::read(profiles_file()?) {
+        Ok(data) => serde_json::from_slice(&data).context("解析 tmml_profiles.json 失败"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error).context("读取游戏档案失败"),
     }
-    let data = fs::read_to_string(&path)?;
-    serde_json::from_str(&data).context("解析 tmml_profiles.json 失败")
 }
 
-fn save(profiles: &[GameProfile]) -> Result<()> {
-    let path = profiles_file()?;
-    let data = serde_json::to_string_pretty(profiles)?;
-    fs::write(&path, data)?;
+fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    let dir = path.parent().context("档案文件缺少父目录")?;
+    fs::create_dir_all(dir)?;
+    let mut tempfile = tempfile::NamedTempFile::new_in(dir)?;
+    tempfile.write_all(data)?;
+    tempfile.as_file().sync_all()?;
+    tempfile.persist(path).context("替换档案文件失败")?;
     Ok(())
 }
 
-fn now_iso() -> String {
-    OffsetDateTime::now_utc().to_string()
+fn save(profiles: &[GameProfile]) -> Result<()> {
+    atomic_write(&profiles_file()?, &serde_json::to_vec_pretty(profiles)?)
 }
 
-/// 创建游戏档案。目前仅实现离线登录；其它登录方式留入口
-pub fn create(auth_type: &str, username: Option<&str>) -> Result<GameProfile> {
-    let parsed = parse_auth_type(auth_type)?;
-    match parsed {
-        AuthType::Offline => {
-            let name = username
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("离线登录需要填写玩家名"))?;
-            let profile = GameProfile {
-                id: Uuid::new_v4().to_string(),
-                name: name.to_string(),
-                auth_type: AuthType::Offline,
-                username: Some(name.to_string()),
-                auth_data: None,
-                created_at: now_iso(),
-            };
-            push_profile(&profile)?;
-            tracing::info!(id = %profile.id, name = %profile.name, "已创建离线游戏档案");
-            Ok(profile)
-        }
-        AuthType::Microsoft | AuthType::AuthlibInjector => {
-            bail!("登录方式 {} 尚未实现", parsed.as_str())
-        }
+fn skin_file(id: &str) -> Result<PathBuf> {
+    let id = Uuid::parse_str(id).context("无效的启动器档案 ID")?;
+    Ok(dirs::dot_minecraft()?
+        .join("tmml_profile_skins")
+        .join(format!("{id}.png")))
+}
+
+fn offline_uuid(name: &str) -> String {
+    // Java UUID.nameUUIDFromBytes(UTF-8("OfflinePlayer:" + name)).
+    let mut hash = Md5::new();
+    hash.update(b"OfflinePlayer:");
+    hash.update(name.as_bytes());
+    let mut digest: [u8; 16] = hash.finalize().into();
+    digest[6] = (digest[6] & 0x0f) | 0x30;
+    digest[8] = (digest[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(digest).simple().to_string()
+}
+
+pub(crate) fn valid_offline_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 16
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn model(value: Option<&str>) -> Result<Option<String>> {
+    match value {
+        Some(model @ ("steve" | "alex")) => Ok(Some(model.into())),
+        None => Ok(None),
+        _ => anyhow::bail!("未知的皮肤模型"),
     }
 }
 
-/// 删除游戏档案；若其为默认/当前档案则同步清空
-pub async fn delete(id: &str) -> Result<()> {
+fn timestamp() -> Result<String> {
+    Ok(OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?)
+}
+
+pub(crate) fn create_offline(
+    username: &str,
+    skin_data: Option<&str>,
+    skin_model: Option<&str>,
+) -> Result<GameProfile> {
+    let name = username.trim();
+    if !valid_offline_name(name) {
+        bail!("玩家名须为 1–16 位英文字母、数字或下划线");
+    }
+    let skin_bytes = skin_data.map(skin::decode_custom_skin).transpose()?;
+    let skin_model = if skin_bytes.is_some() {
+        model(skin_model)?
+    } else {
+        None
+    };
+    let profile = GameProfile {
+        id: Uuid::new_v4().to_string(),
+        name: name.to_owned(),
+        auth_type: AuthType::Offline,
+        username: Some(name.to_owned()),
+        uuid: offline_uuid(name),
+        provider_id: None,
+        skin_url: None,
+        skin_model,
+        custom_skin: skin_bytes.is_some(),
+        created_at: timestamp()?,
+    };
+    let _guard = lock_writes()?;
     let mut profiles = load()?;
-    let before = profiles.len();
-    profiles.retain(|p| p.id != id);
-    if profiles.len() == before {
-        bail!("游戏档案 {} 不存在", id);
+    profiles.push(profile.clone());
+    let path = if let Some(bytes) = skin_bytes {
+        let path = skin_file(&profile.id)?;
+        atomic_write(&path, &bytes)?;
+        Some(path)
+    } else {
+        None
+    };
+    if let Err(error) = save(&profiles) {
+        if let Some(path) = path {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error);
     }
-    save(&profiles)?;
-    // 同步清空默认/当前
+    Ok(profile)
+}
+
+pub(crate) struct OnlinePlayer<'a> {
+    pub uuid: &'a str,
+    pub name: &'a str,
+    pub skin_url: Option<&'a str>,
+    pub skin_model: Option<&'a str>,
+    pub provider_id: Option<&'a str>,
+}
+
+pub(crate) fn create_online(
+    player: OnlinePlayer<'_>,
+    credential: &Credential,
+) -> Result<GameProfile> {
+    let uuid = Uuid::parse_str(player.uuid)
+        .context("认证服务器返回了无效的玩家 UUID")?
+        .simple()
+        .to_string();
+    if player.name.trim().is_empty()
+        || player.name.len() > 128
+        || player.name.chars().any(char::is_control)
+    {
+        bail!("认证服务器返回了无效的玩家名");
+    }
+    let auth_type = match (credential, player.provider_id) {
+        (Credential::Microsoft { .. }, None) => AuthType::Microsoft,
+        (Credential::Yggdrasil { .. }, Some(_)) => AuthType::AuthlibInjector,
+        _ => bail!("认证方式与皮肤站配置不一致"),
+    };
+    let profile = GameProfile {
+        id: Uuid::new_v4().to_string(),
+        name: player.name.to_owned(),
+        auth_type,
+        username: Some(player.name.to_owned()),
+        uuid,
+        provider_id: player.provider_id.map(str::to_owned),
+        skin_url: player.skin_url.map(str::to_owned),
+        skin_model: model(player.skin_model)?,
+        custom_skin: false,
+        created_at: timestamp()?,
+    };
+    let _guard = lock_writes()?;
+    if let Some(provider_id) = &profile.provider_id {
+        auth_yggdrasil::get(provider_id)?;
+    }
+    let mut profiles = load()?;
+    profiles.push(profile.clone());
+    write_credential(&profile.id, credential)?;
+    if let Err(error) = save(&profiles) {
+        let _ = remove_credential(&profile.id);
+        return Err(error);
+    }
+    Ok(profile)
+}
+
+fn entry(id: &str) -> Result<keyring::Entry> {
+    keyring::Entry::new("top.xiaosuoaa.tmml", id).context("系统钥匙串不可用")
+}
+
+fn write_credential(id: &str, credential: &Credential) -> Result<()> {
+    entry(id)?
+        .set_password(&serde_json::to_string(credential)?)
+        .context("无法保存登录凭证；请确认系统钥匙串已启动并解锁")
+}
+
+fn read_credential(id: &str) -> Result<Credential> {
+    let value = entry(id)?
+        .get_password()
+        .context("无法读取登录凭证；请确认系统钥匙串已解锁，或重新登录")?;
+    // Never propagate an error that could contain fragments of the stored value.
+    serde_json::from_str(&value).map_err(|_| anyhow!("登录凭证格式无效，请重新登录"))
+}
+
+fn remove_credential(id: &str) -> Result<()> {
+    match entry(id)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(error).context("无法清理系统钥匙串中的登录凭证"),
+    }
+}
+
+pub async fn delete(id: &str) -> Result<()> {
+    let _auth_guard = LAUNCH_REFRESH.lock().await;
+    let target = id.to_owned();
+    let removed = tokio::task::spawn_blocking(move || -> Result<GameProfile> {
+        let _guard = lock_writes()?;
+        let mut profiles = load()?;
+        let index = profiles
+            .iter()
+            .position(|p| p.id == target)
+            .context("该游戏档案不存在")?;
+        let removed = profiles.remove(index);
+        save(&profiles)?;
+        if removed.auth_type != AuthType::Offline {
+            if let Err(error) = remove_credential(&target) {
+                if let Ok(mut restored) = load() {
+                    restored.insert(index, removed);
+                    let _ = save(&restored);
+                }
+                return Err(error);
+            }
+        }
+        if removed.custom_skin {
+            if let Ok(path) = skin_file(&target) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        Ok(removed)
+    })
+    .await??;
     let _ = MainConfig::update(|config| {
         if config.default_profile_id.as_deref() == Some(id) {
             config.default_profile_id = None;
@@ -118,54 +299,127 @@ pub async fn delete(id: &str) -> Result<()> {
     if current.as_ref().map(|p| p.id.as_str()) == Some(id) {
         *current = None;
     }
-    tracing::info!(id, "已删除游戏档案");
+    tracing::info!(id = %removed.id, "已删除游戏档案");
     Ok(())
 }
 
-fn push_profile(profile: &GameProfile) -> Result<()> {
-    let mut profiles = load()?;
-    profiles.push(profile.clone());
-    save(&profiles)
-}
-
-/// 列出全部游戏档案
 pub fn list() -> Result<Vec<GameProfile>> {
     load()
 }
 
-/// 获取单个游戏档案，不存在返回 None
 pub fn get(id: &str) -> Result<Option<GameProfile>> {
     Ok(load()?.into_iter().find(|p| p.id == id))
 }
 
-/// 启动时调用：根据全局默认档案自动切换当前档案（无默认则切换到第一个档案）
 pub async fn init_current() -> Result<()> {
     let config = MainConfig::get().await;
     let profiles = list()?;
-    let mut current = CURRENT_PROFILE.lock().await;
-    *current = match config.default_profile_id.as_deref() {
-        Some(id) => get(id)?.or_else(|| profiles.first().cloned()),
-        None => profiles.first().cloned(),
-    };
+    *CURRENT_PROFILE.lock().await = config
+        .default_profile_id
+        .as_ref()
+        .and_then(|id| profiles.iter().find(|p| &p.id == id))
+        .or_else(|| profiles.first())
+        .cloned();
     Ok(())
 }
 
-/// 获取当前激活的游戏档案
 pub async fn get_current() -> Option<GameProfile> {
     CURRENT_PROFILE.lock().await.clone()
 }
 
-/// 设置当前激活的游戏档案
 pub async fn set_current(profile: Option<GameProfile>) {
     *CURRENT_PROFILE.lock().await = profile;
 }
 
-fn parse_auth_type(s: &str) -> Result<AuthType> {
-    match s.to_lowercase().as_str() {
-        "offline" => Ok(AuthType::Offline),
-        "microsoft" => Ok(AuthType::Microsoft),
-        "authlib-injector" | "authlib_injector" => Ok(AuthType::AuthlibInjector),
-        _ => bail!("未知的登录方式: {}", s),
+pub async fn get_avatar(profile: &GameProfile) -> Result<Option<String>> {
+    if profile.custom_skin {
+        let bytes = tokio::fs::read(skin_file(&profile.id)?)
+            .await
+            .context("读取自定义皮肤失败")?;
+        return skin::avatar_from_bytes(&bytes).map(Some);
+    }
+    if let Some(url) = &profile.skin_url {
+        let data = skin::preview_remote(url).await?;
+        let encoded = data
+            .strip_prefix("data:image/png;base64,")
+            .context("皮肤预览数据格式不正确")?;
+        return skin::avatar_from_bytes(&STANDARD.decode(encoded)?).map(Some);
+    }
+    if profile.auth_type == AuthType::Offline {
+        return skin::get_profile_avatar(&profile.name).await;
+    }
+    Ok(None)
+}
+
+pub async fn launch_auth(profile: &GameProfile) -> Result<LaunchAuth> {
+    if profile.auth_type == AuthType::Offline {
+        return Ok(LaunchAuth {
+            access_token: "0".into(),
+            xuid: None,
+            client_id: None,
+            ygg_api_url: None,
+        });
+    }
+    let _guard = LAUNCH_REFRESH.lock().await;
+    let id = profile.id.clone();
+    let credential = tokio::task::spawn_blocking(move || read_credential(&id)).await??;
+    let (auth, updated) = match (credential, &profile.auth_type) {
+        (Credential::Microsoft { refresh_token }, AuthType::Microsoft) => {
+            let login = auth_microsoft::refresh(&refresh_token).await?;
+            if !same_uuid(&login.uuid, &profile.uuid) {
+                bail!("微软账户返回了不同的 Minecraft 玩家档案，请重新登录");
+            }
+            (
+                LaunchAuth {
+                    access_token: login.access_token,
+                    xuid: Some(login.xuid),
+                    client_id: Some(auth_microsoft::client_id().to_owned()),
+                    ygg_api_url: None,
+                },
+                Credential::Microsoft {
+                    refresh_token: login.refresh_token,
+                },
+            )
+        }
+        (
+            Credential::Yggdrasil {
+                access_token,
+                client_token,
+            },
+            AuthType::AuthlibInjector,
+        ) => {
+            let provider_id = profile
+                .provider_id
+                .as_deref()
+                .context("档案没有关联皮肤站")?;
+            let provider = auth_yggdrasil::get(provider_id)?;
+            let token =
+                auth_yggdrasil::refresh(&provider, &access_token, &client_token, &profile.uuid)
+                    .await?;
+            (
+                LaunchAuth {
+                    access_token: token.clone(),
+                    xuid: None,
+                    client_id: None,
+                    ygg_api_url: Some(provider.api_url),
+                },
+                Credential::Yggdrasil {
+                    access_token: token,
+                    client_token,
+                },
+            )
+        }
+        _ => bail!("凭证与档案登录方式不匹配，请重新登录"),
+    };
+    let id = profile.id.clone();
+    tokio::task::spawn_blocking(move || write_credential(&id, &updated)).await??;
+    Ok(auth)
+}
+
+pub(crate) fn same_uuid(a: &str, b: &str) -> bool {
+    match (Uuid::parse_str(a), Uuid::parse_str(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -174,29 +428,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_auth_type_known() {
-        assert_eq!(parse_auth_type("offline").unwrap(), AuthType::Offline);
-        assert_eq!(parse_auth_type("Microsoft").unwrap(), AuthType::Microsoft);
-        assert_eq!(
-            parse_auth_type("authlib-injector").unwrap(),
-            AuthType::AuthlibInjector
-        );
-        assert_eq!(
-            parse_auth_type("AUTHLIB_INJECTOR").unwrap(),
-            AuthType::AuthlibInjector
-        );
-        assert!(parse_auth_type("foo").is_err());
+    fn generates_the_java_offline_uuid() {
+        assert_eq!(offline_uuid("Notch"), "b50ad385829d3141a2167e7d7539ba7f");
+        assert_ne!(offline_uuid("notch"), offline_uuid("Notch"));
     }
 
     #[test]
-    fn auth_type_serde_roundtrip() {
+    fn auth_type_matches_the_app_wire_format() {
         assert_eq!(
-            serde_json::to_string(&AuthType::Offline).unwrap(),
-            "\"offline\""
+            serde_json::to_string(&AuthType::AuthlibInjector).unwrap(),
+            "\"authlib-injector\""
         );
-        assert_eq!(
-            serde_json::from_str::<AuthType>("\"microsoft\"").unwrap(),
-            AuthType::Microsoft
-        );
+    }
+
+    #[test]
+    fn validates_names_and_compares_real_uuids() {
+        assert!(valid_offline_name("A_0"));
+        assert!(!valid_offline_name("Steve/.."));
+        assert!(!valid_offline_name("史蒂夫"));
+        assert!(same_uuid(
+            "b50ad385829d3141a2167e7d7539ba7f",
+            "B50AD385-829D-3141-A216-7E7D7539BA7F"
+        ));
+        assert!(!same_uuid("invalid", "invalid"));
     }
 }

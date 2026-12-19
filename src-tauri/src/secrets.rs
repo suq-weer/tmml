@@ -8,11 +8,11 @@
 const EMBEDDED_CURSEFORGE_API_KEY: &str =
     "$2a$10$XhjtJLg42xoV99rg2l3RZuGVzlu4.oiI.1FxvTf.d5DP2YKQj/oC.";
 
-/// Microsoft Entra 应用（客户端）ID。
+/// Microsoft Entra 应用（公共客户端）ID，用于 Microsoft / Xbox 设备码登录。
 ///
-/// 正版登录尚未接入；待实现 Microsoft/Xbox 登录时使用。
-#[allow(dead_code)]
-pub const MOJANG_CLIENT_ID: &str = "67882ea7-e6bf-478a-801b-eba00e704672";
+/// 客户端 ID 是公开标识而非密钥；设备码登录属于公共客户端流程，不需要客户端密钥。
+/// 见 `auth_microsoft`。
+pub const MICROSOFT_CLIENT_ID: &str = "1d0ff193-113d-4913-a585-6b0938fafe4d";
 
 /// 返回当前生效的 CurseForge API 密钥：环境变量优先，否则使用内置值。
 pub fn curseforge_api_key() -> Option<String> {
