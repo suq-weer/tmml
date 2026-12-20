@@ -71,6 +71,51 @@ test('正在运行的实例不重复启动，也不能销毁面板', async () =>
   assert.equal(store.sessions.value.length, 1);
 });
 
+test('大量游戏批次只替换一次日志快照，保留最近输出并提示省略', async () => {
+  const { watch } = await import('vue');
+  const island = running.open_instance(instance);
+  const push = (lines, dropped = 0) => ipc.listeners['mc-session-log-batch']({ payload: { sessionId: 41, lines, dropped } });
+  push(['early 1', 'early 2']);
+  await running.launch_backend(instance);
+  assert.deepEqual(store.logsBySid[island.id].map(line => line.text), ['early 1', 'early 2']);
+  let updates = 0;
+  const stop = watch(() => store.logsBySid[island.id], () => updates++, { flush: 'sync' });
+  try {
+    push(Array.from({ length: 10_000 }, (_, i) => `game ${i}`), 25);
+    const tail = store.logsBySid[island.id];
+    assert.equal(updates, 1);
+    assert.equal(tail.length, 800);
+    assert.match(tail[0].text, /已省略 9226 行/);
+    assert.equal(tail.at(-1).text, 'game 9999');
+    push(Array.from({ length: 85 }, () => '长'.repeat(10_000)));
+    const bounded = store.logsBySid[island.id];
+    assert.equal(updates, 2);
+    assert.ok(bounded.reduce((sum, line) => sum + line.text.length, 0) <= 512 * 1024);
+    assert.match(bounded.at(-1).text, /已截断/);
+    assert.ok(bounded.at(-1).text.length <= 8192);
+  } finally { stop(); }
+});
+
+test('日志预览跳过空白与仅含终端控制序列的游戏行，不占行数或触发省略提示', async () => {
+  const id = await running.launch_backend(instance);
+  const single = (text, kind = 'game') => ipc.listeners['mc-session-log']({ payload: { sessionId: 41, text, kind } });
+  const batch = (lines, dropped = 0) => ipc.listeners['mc-session-log-batch']({ payload: { sessionId: 41, lines, dropped } });
+  const stack = '\t\x1b[31mat example.Main.main(Main.java:3)\x1b[m';
+  single('\r');
+  batch(['[Render thread/INFO]: Stopping!', '', '\r', '\x1b[m', ...Array(801).fill(' \x1b[0m\r\t '), stack]);
+  single('[进程] Minecraft 已正常退出', 'system');
+  const snapshot = store.logsBySid[id];
+  assert.deepEqual(snapshot, [
+    { text: '[Render thread/INFO]: Stopping!', kind: 'game' },
+    { text: stack, kind: 'game' },
+    { text: '[进程] Minecraft 已正常退出', kind: 'system' },
+  ]);
+  batch(['\x1b[2K', '\r', '  ']);
+  assert.equal(store.logsBySid[id], snapshot);
+  batch(['\x1b[m'], 2);
+  assert.equal(store.logsBySid[id].at(-1).text, '[启动器] 输出过快，已省略 2 行');
+});
+
 test('并发启动只发送一次 IPC', async () => {
   let resolve;
   ipc.reply(new Promise(done => { resolve = done; }));

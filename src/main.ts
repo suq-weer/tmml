@@ -35,6 +35,7 @@ import SettingsDownload from "./pages/settings/Download.vue";
 import SettingsLaunch from "./pages/settings/Launch.vue";
 import SettingsDisplay from "./pages/settings/Display.vue";
 import SettingsJava from "./pages/settings/Java.vue";
+import SettingsMaintenance from "./pages/settings/Maintenance.vue";
 import { SETTINGS_DEFAULT_PATH } from "./libs/settings_sections";
 import { bootstrap_accent } from "./libs/global_config";
 import { bootstrap_appearance } from "./libs/appearance";
@@ -168,6 +169,11 @@ const router = createRouter({
           path: "display",
           name: "settings-display",
           component: SettingsDisplay,
+        },
+        {
+          path: "maintenance",
+          name: "settings-maintenance",
+          component: SettingsMaintenance,
         },
       ],
     },

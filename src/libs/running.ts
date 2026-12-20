@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
-import { reactive, ref } from 'vue';
+import { reactive, ref, shallowReactive } from 'vue';
 import { useNotificationStore } from './notifications';
 const { pushNotification } = useNotificationStore();
 
@@ -18,6 +18,8 @@ export interface RunningInstance {
  * 进入 terminal 状态（exited/error）后不自动销毁，由用户在面板里手动销毁。
  */
 export type RunningStatus = 'idle' | 'launching' | 'running' | 'exited' | 'error';
+import type { CrashDiagnosis } from './crash_diagnosis';
+export type GameExitReason = 'normal' | 'stopped' | 'crashed';
 
 /** 日志来源：system 为启动器自身流程（natives/命令等），game 为 Minecraft 输出 */
 export type LogKind = 'system' | 'game';
@@ -43,6 +45,8 @@ export interface RunningSession {
     freshOpen: boolean;
     pid: number | null;
     exitCode: number | null;
+    exitReason?: GameExitReason | null;
+    diagnosis?: CrashDiagnosis | null;
     message?: string | null;
 }
 
@@ -51,6 +55,8 @@ interface SessionStatePayload {
     status: RunningStatus;
     pid?: number | null;
     exitCode?: number | null;
+    exitReason?: GameExitReason | null;
+    diagnosis?: CrashDiagnosis | null;
     message?: string | null;
 }
 
@@ -65,6 +71,8 @@ interface LaunchReply {
 }
 
 const MAX_LOG_LINES = 800;
+const MAX_LOG_CHARS = 512 * 1024;
+const MAX_LINE_CHARS = 8192;
 
 let next_session_id = 1;
 let next_idle_id = Number.MAX_SAFE_INTEGER;
@@ -73,7 +81,7 @@ const launchingInstances = new Set<string>();
 const sessions = ref<RunningSession[]>([]);
 const expandedId = ref<number | null>(null);
 /** 每个会话的日志行（独立于会话是否已注册，事件先到会先缓冲） */
-const logsBySid = reactive<Record<number, IslandLogLine[]>>({});
+const logsBySid = shallowReactive<Record<number, IslandLogLine[]>>({});
 /** 最近一次状态（会话尚未创建时先记录，创建时补挂） */
 const latestState = reactive<Record<number, Omit<SessionStatePayload, 'sessionId'> & { endedAt: number | null }>>({});
 
@@ -125,6 +133,8 @@ export function launch_instance(instance: RunningInstance, sessionId?: number): 
         freshOpen: true,
         pid: st?.pid ?? null,
         exitCode: st?.exitCode ?? null,
+        exitReason: st?.exitReason ?? null,
+        diagnosis: st?.diagnosis ?? null,
         message: st?.message ?? null,
     };
     logsBySid[id] = logsBySid[backendId] ?? [];
@@ -215,18 +225,57 @@ export function collapse() {
     expandedId.value = null;
 }
 
+/** 仅用可见内容决定是否占一行；保留有内容行原本的缩进和 ANSI 颜色。 */
+function hasVisibleGameLog(text: string): boolean {
+    const visible = text.includes('\x1b')
+        ? text.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b/g, '')
+        : text;
+    return visible.trim().length > 0;
+}
+
 export function append_log(session_id: number, line: IslandLogLine) {
-    if (!logsBySid[session_id]) logsBySid[session_id] = [];
-    const arr = logsBySid[session_id];
-    arr.push(line);
-    if (arr.length > MAX_LOG_LINES) {
-        arr.splice(0, arr.length - MAX_LOG_LINES);
+    if (line.kind === 'game' && !hasVisibleGameLog(line.text)) return;
+    append_logs(session_id, [line]);
+}
+
+function append_logs(sessionId: number, lines: IslandLogLine[], dropped = 0) {
+    if (!lines.length && !dropped) return;
+    const previous = logsBySid[sessionId] ?? [];
+    // 从尾部取日志；每批只替换一次浅响应式快照，不对每行触发 Vue 更新。
+    let chars = 0;
+    const retained: IslandLogLine[] = [];
+    function keep(line: IslandLogLine) {
+        if (line.text.length > MAX_LINE_CHARS) {
+            const suffix = ' … [已截断]';
+            let end = MAX_LINE_CHARS - suffix.length;
+            const last = line.text.charCodeAt(end - 1);
+            if (last >= 0xd800 && last <= 0xdbff) end--;
+            line = { ...line, text: line.text.slice(0, end) + suffix };
+        }
+        if (chars + line.text.length > MAX_LOG_CHARS || retained.length >= MAX_LOG_LINES) return false;
+        chars += line.text.length;
+        retained.push(line);
+        return true;
     }
+    let i = lines.length - 1;
+    while (i >= 0 && keep(lines[i])) i--;
+    if (dropped || i >= 0) {
+        // 给省略提示预留空间；该批仍优先保留最靠后的游戏输出。
+        while (retained.length >= MAX_LOG_LINES || chars > MAX_LOG_CHARS - 80) {
+            chars -= retained.pop()!.text.length;
+            i++;
+        }
+        keep({ text: `[启动器] 输出过快，已省略 ${dropped + i + 1} 行`, kind: 'system' });
+    }
+    if (i < 0) {
+        for (let j = previous.length - 1; j >= 0 && keep(previous[j]); j--) { /* newest first */ }
+    }
+    logsBySid[sessionId] = retained.reverse();
 }
 
 function patch_session_state(
     id: number,
-    partial: Partial<Pick<RunningSession, 'status' | 'pid' | 'exitCode' | 'message'>>,
+    partial: Partial<Pick<RunningSession, 'status' | 'pid' | 'exitCode' | 'exitReason' | 'message'>>,
 ) {
     const session = sessions.value.find(s => s.id === id);
     const backendId = session?.backendSessionId ?? id;
@@ -236,22 +285,28 @@ function patch_session_state(
         status: partial.status ?? session?.status ?? previous?.status ?? 'launching',
         pid: partial.pid ?? session?.pid ?? previous?.pid,
         exitCode: partial.exitCode ?? session?.exitCode ?? previous?.exitCode,
+        exitReason: partial.exitReason ?? session?.exitReason ?? previous?.exitReason,
+        diagnosis: session?.diagnosis ?? previous?.diagnosis,
         message: partial.message ?? session?.message ?? previous?.message,
     });
 }
 
 function apply_state(payload: SessionStatePayload) {
     const { sessionId, ...rest } = payload;
+    const diagnosis = payload.status === 'exited' && payload.exitReason === 'crashed'
+        ? payload.diagnosis ?? null : null;
     const endedAt = payload.status === 'exited' || payload.status === 'error'
         ? latestState[sessionId]?.endedAt ?? Date.now()
         : null;
-    latestState[sessionId] = { ...rest, endedAt };
+    latestState[sessionId] = { ...rest, endedAt, diagnosis };
     const s = sessions.value.find((x) => (x.backendSessionId ?? x.id) === sessionId);
     if (!s) return;
     s.status = payload.status;
     s.endedAt = endedAt;
     s.pid = payload.pid ?? null;
     s.exitCode = payload.exitCode ?? null;
+    s.exitReason = payload.exitReason ?? null;
+    s.diagnosis = diagnosis;
     if (payload.message !== undefined) s.message = payload.message;
 }
 
@@ -301,7 +356,15 @@ export async function init_session_events() {
     const log = await listen<SessionLogPayload>('mc-session-log', (e) => {
         handle_log(e.payload);
     });
-    unlisteners = [state, log];
+    const batch = await listen<{ sessionId: number; lines: string[]; dropped: number }>('mc-session-log-batch', ({ payload }) => {
+        const session = sessions.value.find(s => (s.backendSessionId ?? s.id) === payload.sessionId);
+        // 先去掉无法显示的终端占位行，避免虚拟滚动留洞，也避免挤掉有效日志。
+        const lines = payload.lines.filter(hasVisibleGameLog);
+        const dropped = payload.dropped + Math.max(0, lines.length - MAX_LOG_LINES);
+        append_logs(session?.id ?? payload.sessionId,
+            lines.slice(-MAX_LOG_LINES).map(text => ({ text, kind: 'game' })), dropped);
+    });
+    unlisteners = [state, log, batch];
 }
 
 export function dispose_session_events() {

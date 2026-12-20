@@ -12,6 +12,9 @@ pub mod java;
 pub mod jdk;
 pub mod launcher;
 pub mod loader;
+mod log;
+mod maintenance_cache;
+mod performance;
 pub mod platform;
 pub mod profile;
 mod profile_auth;
@@ -1045,6 +1048,7 @@ async fn delete_managed_jdk(java_path: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    log::init_logger();
     tauri::Builder::default()
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
@@ -1115,6 +1119,14 @@ pub fn run() {
             get_instance_icon,
             launcher::launch_minecraft,
             launcher::stop_minecraft_session,
+            performance::get_game_performance,
+            performance::get_device_summary,
+            maintenance_cache::get_cache_usage,
+            maintenance_cache::clear_cache,
+            log::get_log_settings,
+            log::set_log_settings,
+            log::get_log_status,
+            log::cleanup_launcher_logs,
             get_main_config,
             get_download_source_capabilities,
             set_main_config,

@@ -8,19 +8,23 @@
 
 > <del>_注：目前项目仍作为空壳，还不能实现完整的 Minecraft 启动器体验_</del>
 >
-> 已完成启动功能，现在正在进行 UI 交互设计，完善启动器体验中。
+> <del>_已完成启动功能，现在正在进行 UI 交互设计，完善启动器体验中_</del>
+> 
+> 可以实现一些基础整合包的启动与长期游玩
 
 ### 正在实现
 
 #### 后端
 
-##### 离线登录+启动 Minecraft
+##### 登录+启动 Minecraft
 
 - [x] 原版较新版本 Minecraft 下载
 - [x] Minecraft 实例管理
 - [x] 游戏档案管理
 - [x] JVM 参数生成
 - [x] Minecraft 启动（离线）
+- [x] Minecraft 启动（皮肤站）
+- [ ] Minecraft 启动（微软正版）**（正在实现）**
 
 ##### ModLoader 适配
 
@@ -33,9 +37,9 @@
 #### 前端
 
 - [x] MC 下载进度监测
-- [ ] UI 初步设计
-- [ ] Modrinth api 适配
-- [ ] Curseforge api 适配
+- [x] UI 初步设计
+- [x] Modrinth api 适配
+- [x] Curseforge api 适配
 
 ## Linux PKG 分发
 
@@ -58,7 +62,7 @@ makepkg --nodeps
 
 ## 下载源与中国镜像
 
-Minecraft、Fabric、NeoForge、Modrinth 与 CurseForge 可在「设置 → 下载」分别选择官方或兼容镜像。镜像 API、服务限制、CurseForge 官方 key 与 MCIM 接入登记要求见 [下载源说明](docs/download-sources.md)。
+Minecraft、Fabric、NeoForge、Modrinth 与 CurseForge 可在「设置 → 下载」分别选择官方或兼容镜像。
 
 ## 推荐的 IDE 配置
 

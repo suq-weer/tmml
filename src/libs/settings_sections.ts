@@ -40,4 +40,10 @@ export const SETTINGS_NAV: SettingsNavSection[] = [
       { path: "/settings/display", label: "显示与游戏", icon: "tune" },
     ],
   },
+  {
+    subheader: "高级与维护",
+    items: [
+      { path: "/settings/maintenance", label: "维护与诊断", icon: "build" },
+    ],
+  },
 ];

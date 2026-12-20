@@ -23,16 +23,8 @@ pub async fn fetch_and_parse_json<T: DeserializeOwned + Debug>(url: &str) -> Res
             return Ok(v);
         }
         Err(e) => {
-            tracing::error!(
-                "反序列化失败，第 {} 行第 {} 列: {}",
-                e.line(),
-                e.column(),
-                e
-            );
-            tracing::error!(
-                "响应体开头: {}",
-                &data_text.chars().take(200).collect::<String>()
-            );
+            // 服务端可能返回任意文本；不把响应内容或带上下文的解析错误写入日志。
+            tracing::error!(line = e.line(), column = e.column(), "版本 JSON 解析失败");
             anyhow::bail!("解析 version.json 时遇到错误");
         }
     }

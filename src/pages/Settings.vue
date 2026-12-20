@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { computed } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import SettingsShell from "../components/SettingsShell.vue";
 import RouteTransitionView from "../components/RouteTransitionView.vue";
@@ -14,6 +15,7 @@ import "@mdui/icons/palette.js";
 import "@mdui/icons/download.js";
 import "@mdui/icons/play-circle.js";
 import "@mdui/icons/tune.js";
+import "@mdui/icons/build.js";
 
 const route = useRoute();
 const router = useRouter();
@@ -30,13 +32,19 @@ function isActive(item: SettingsNavItem): boolean {
   return route.path === item.path;
 }
 
+const description = computed(() =>
+  route.path === "/settings/maintenance"
+    ? "独立的高级维护入口：缓存清理与启动器日志设置会立即影响全局文件，请先阅读各面板内的维护范围说明。"
+    : "修改会即时保存到本地配置文件，并作为新建实例的默认值。",
+);
+
 function goBack(): void {
   leaveCurrentSection(SETTINGS_PREFIX);
 }
 </script>
 
 <template>
-  <SettingsShell title="全局配置" description="修改会即时保存到本地配置文件，并作为新建实例的默认值。" @back="goBack">
+  <SettingsShell title="全局配置" :description="description" @back="goBack">
     <template #navigation>
       <mdui-list>
         <template v-for="section in SETTINGS_NAV" :key="section.subheader">

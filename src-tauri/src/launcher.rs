@@ -2,25 +2,30 @@
 //!
 //! `launch_minecraft` 校验实例后立即返回 sessionId，真正的启动流程放到独立 OS 线程：
 //! 预检 Java → 解压 natives（日志写入 Island）→ 生成最终命令并打印 → 在 PTY 中拉起
-//! Minecraft → 把真实终端输出实时转成 `mc-session-log` 事件（保留颜色/转义），并在
-//! 进程退出后发出 `mc-session-state`（exited/error）。前端据此把 Island 置为「已停止」。
+//! Minecraft → 把真实终端输出（保留颜色/转义）经有界、限速的批量转发为
+//! `mc-session-log-batch` 事件；系统日志仍逐条发送 `mc-session-log`。进程退出前会
+//! 冲刷最后一批游戏日志，再发出 `mc-session-state`（exited/error）。前端据此把 Island
+//! 置为「已停止」。
 
 pub mod command;
 pub mod authlib;
+mod crash;
+pub mod log_batch;
 pub mod logfmt;
 pub mod natives;
 pub mod redact;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::Read,
     panic::{self, AssertUnwindSafe},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, LazyLock, Mutex,
+        mpsc, Arc, LazyLock, Mutex,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, Context, Result};
@@ -41,12 +46,15 @@ use crate::{
 
 use self::{
     command::{build_final_command, LaunchAuthRef, LaunchCommand, LaunchContext, LaunchPaths},
+    log_batch::{GameLogPublisher, GameLogQueue, SessionLogBatchPayload},
     natives::{extract_natives, resolve_native_tasks},
     redact::Redactor,
 };
 
 pub const SESSION_STATE_EVENT: &str = "mc-session-state";
 pub const SESSION_LOG_EVENT: &str = "mc-session-log";
+/// 游戏日志批量事件：`{sessionId, lines: string[], dropped: number}`。
+pub const SESSION_LOG_BATCH_EVENT: &str = "mc-session-log-batch";
 
 pub const LAUNCHER_NAME: &str = "tmml";
 
@@ -63,7 +71,19 @@ pub struct SessionStatePayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    exit_reason: Option<ExitReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnosis: Option<crash::CrashDiagnosis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum ExitReason {
+    Normal,
+    Stopped,
+    Crashed,
 }
 
 #[derive(Serialize, Clone)]
@@ -95,8 +115,14 @@ fn emit_state(
         status: status.to_string(),
         pid,
         exit_code,
+        exit_reason: None,
+        diagnosis: None,
         message,
     };
+    publish_state(app, payload);
+}
+
+fn publish_state(app: &AppHandle, payload: SessionStatePayload) {
     if let Err(e) = app.emit(SESSION_STATE_EVENT, &payload) {
         tracing::warn!("发送会话状态事件失败: {}", e);
     }
@@ -118,6 +144,8 @@ fn emit_log(app: &AppHandle, session_id: u64, text: String, kind: &str) {
 struct SessionHandle {
     instance_id: String,
     cancel: Arc<AtomicBool>,
+    pid: Option<u32>,
+    reaped: bool,
     killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>>,
 }
 
@@ -130,6 +158,10 @@ pub fn has_active_instance(instance_id: &str) -> bool {
         .lock()
         .map(|reg| reg.values().any(|s| s.instance_id == instance_id))
         .unwrap_or(true)
+}
+
+pub(crate) fn running_pid(session_id: u64) -> Option<u32> {
+    SESSIONS.lock().ok()?.get(&session_id)?.pid
 }
 
 fn drop_session(session_id: u64) {
@@ -239,11 +271,16 @@ pub async fn launch_minecraft(app: AppHandle, instance_id: String) -> Result<Lau
         let mut reg = SESSIONS
             .lock()
             .map_err(|e| format!("会话表锁被污染: {}", e))?;
+        if reg.values().any(|session| session.instance_id == instance_id) {
+            return Err("此实例已有启动会话，请稍候再试".to_string());
+        }
         reg.insert(
             session_id,
             SessionHandle {
                 instance_id: instance_id.clone(),
                 cancel: cancel.clone(),
+                pid: None,
+                reaped: false,
                 killer: Arc::new(Mutex::new(None)),
             },
         );
@@ -267,10 +304,13 @@ pub async fn launch_minecraft(app: AppHandle, instance_id: String) -> Result<Lau
         client_jar,
     };
 
-    thread::Builder::new()
+    if let Err(e) = thread::Builder::new()
         .name(format!("mc-session-{}", session_id))
         .spawn(move || run_session(app, bundle))
-        .map_err(|e| format!("创建启动线程失败: {}", e))?;
+    {
+        drop_session(session_id);
+        return Err(format!("创建启动线程失败: {}", e));
+    }
 
     tracing::info!(session_id, version_id, "已创建 Minecraft 启动会话");
     Ok(LaunchReply { session_id })
@@ -282,13 +322,12 @@ pub fn stop_minecraft_session(session_id: u64) -> Result<(), String> {
     let reg = SESSIONS
         .lock()
         .map_err(|e| format!("会话表锁被污染: {}", e))?;
-    if let Some(handle) = reg.get(&session_id) {
-        handle.cancel.store(true, Ordering::Relaxed);
-        if let Ok(mut killer) = handle.killer.lock() {
-            if let Some(k) = killer.as_mut() {
-                let _ = k.kill();
-            }
+    if let Some(handle) = reg.get(&session_id).filter(|s| !s.reaped) {
+        let mut killer = handle.killer.lock().map_err(|_| "无法访问进程终止句柄")?;
+        if let Some(k) = killer.as_mut() {
+            k.kill().map_err(|e| format!("终止 Minecraft 失败: {e}"))?;
         }
+        handle.cancel.store(true, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -478,6 +517,7 @@ fn run_session(app: AppHandle, bundle: SessionBundle) {
 
 fn run_session_inner(app: &AppHandle, b: &SessionBundle) {
     let sid = b.session_id;
+    let started = Instant::now();
     let initial_redactor = Redactor::default();
 
     emit_state(app, sid, "launching", None, None, None);
@@ -508,6 +548,7 @@ fn run_session_inner(app: &AppHandle, b: &SessionBundle) {
     }
 
     // 1. Java 预检
+    let java_started = Instant::now();
     if let Err(e) =
         preflight_java(app, b, &mut |text| log_system(app, sid, &initial_redactor, text))
     {
@@ -517,6 +558,8 @@ fn run_session_inner(app: &AppHandle, b: &SessionBundle) {
     }
 
     // 2. natives 定位与解压（日志写入 Island）
+    let natives_started = Instant::now();
+    let java_ms = natives_started.duration_since(java_started).as_millis();
     let tasks = resolve_native_tasks(&b.content, &b.libraries_root);
     if !tasks.is_empty() {
         if b.natives_dir.exists() {
@@ -589,6 +632,8 @@ fn run_session_inner(app: &AppHandle, b: &SessionBundle) {
     }
 
     // 3. 登录认证：刷新/确认凭证；皮肤站额外准备 authlib-injector 与元数据预获取
+    let auth_started = Instant::now();
+    let natives_ms = auth_started.duration_since(natives_started).as_millis();
     log_system(
         app,
         sid,
@@ -605,6 +650,7 @@ fn run_session_inner(app: &AppHandle, b: &SessionBundle) {
             return;
         }
     };
+    let auth_ms = auth_started.elapsed().as_millis();
     // 从这里开始的所有输出（系统日志、游戏输出、错误/退出状态）都要按已知敏感值脱敏。
     let redactor = Redactor::new(&auth.sensitive_values);
     log_system(
@@ -650,6 +696,7 @@ fn run_session_inner(app: &AppHandle, b: &SessionBundle) {
     }
 
     // 4. 生成最终启动命令
+    let command_started = Instant::now();
     let paths = LaunchPaths {
         game_dir: b.game_dir.clone(),
         natives_dir: b.natives_dir.clone(),
@@ -691,9 +738,16 @@ fn run_session_inner(app: &AppHandle, b: &SessionBundle) {
     }
     // command.display 已逐参数脱敏；再走一遍 redactor 作为纵深防御。
     log_system(app, sid, &redactor, format!("[命令] {}", command.display));
+    let command_ms = command_started.elapsed().as_millis();
+    emit_log(
+        app,
+        sid,
+        format!("[耗时] 启动准备：Java 预检 {java_ms} ms，原生库 {natives_ms} ms，认证 {auth_ms} ms，生成并记录命令 {command_ms} ms"),
+        "system",
+    );
 
     // 5. PTY 拉起 Minecraft 并持续转发游戏日志（同样经过脱敏）
-    spawn_and_run(app, b, command, redactor);
+    spawn_and_run(app, b, command, redactor, started);
 }
 
 /// 启动前的 Java 兼容性检查。
@@ -804,10 +858,17 @@ fn emit_toast(app: &AppHandle, level: &str, title: &str, message: String) {
     }
 }
 
-fn spawn_and_run(app: &AppHandle, b: &SessionBundle, command: LaunchCommand, redactor: Redactor) {
+fn spawn_and_run(
+    app: &AppHandle,
+    b: &SessionBundle,
+    command: LaunchCommand,
+    redactor: Redactor,
+    launch_started: Instant,
+) {
     let sid = b.session_id;
     let syslog = |text: String| emit_log(app, sid, redactor.redact(&text), "system");
 
+    let process_started = Instant::now();
     let pty_system = native_pty_system();
     let pair = match pty_system.openpty(PtySize {
         rows: 40,
@@ -831,6 +892,11 @@ fn spawn_and_run(app: &AppHandle, b: &SessionBundle, command: LaunchCommand, red
     }
     cb.cwd(&b.game_dir);
 
+    let crash_baseline = crash::CrashBaseline::capture(&b.game_dir);
+    if b.cancel.load(Ordering::Relaxed) {
+        emit_state(app, sid, "exited", None, None, Some("已停止（启动被取消）".into()));
+        return;
+    }
     let mut child = match slave.spawn_command(cb) {
         Ok(child) => child,
         Err(e) => {
@@ -840,25 +906,40 @@ fn spawn_and_run(app: &AppHandle, b: &SessionBundle, command: LaunchCommand, red
             return;
         }
     };
+    let spawned = Instant::now();
     // slave 已由子进程持有，关闭我们这一侧，保证子进程退出后 master 读到 EOF
     drop(slave);
 
     // 登记 kill 句柄（供「停止/退出兜底」通过注册表使用）
-    let killer = child.clone_killer();
+    let pid = child.process_id();
+    let mut killer = child.clone_killer();
     {
         if let Ok(mut reg) = SESSIONS.lock() {
             if let Some(handle) = reg.get_mut(&sid) {
+                if b.cancel.load(Ordering::Relaxed) {
+                    let _ = killer.kill();
+                }
+                handle.pid = pid;
                 *handle.killer.lock().unwrap_or_else(|e| e.into_inner()) = Some(killer);
             }
         }
     }
 
-    let pid = child.process_id();
     emit_state(app, sid, "running", pid, None, None);
     syslog(format!(
         "[进程] Minecraft 已启动{}",
         pid.map(|p| format!("（PID {}）", p)).unwrap_or_default()
     ));
+    emit_log(
+        app,
+        sid,
+        format!(
+            "[耗时] 创建终端和进程 {} ms，启动流程至进程创建合计 {} ms",
+            spawned.duration_since(process_started).as_millis(),
+            spawned.duration_since(launch_started).as_millis(),
+        ),
+        "system",
+    );
 
     // 记录最后一次启动的实例（供主界面“继续启动”）
     let record = runtime::LastLaunchedInstance {
@@ -880,51 +961,143 @@ fn spawn_and_run(app: &AppHandle, b: &SessionBundle, command: LaunchCommand, red
     let reader_app = app.clone();
     let reader_flag = runtime_too_old.clone();
     let reader_redactor = redactor.clone();
+    let tail = Arc::new(Mutex::new(DiagnosticTail::default()));
+    let reader_tail = tail.clone();
+    // 游戏日志走有界、限速的批量事件；系统日志仍然逐条走 `mc-session-log`。
+    let batch_app = app.clone();
+    let mut game_log = GameLogPublisher::start(sid, move |payload: SessionLogBatchPayload| {
+        if let Err(e) = batch_app.emit(SESSION_LOG_BATCH_EVENT, &payload) {
+            tracing::warn!("发送会话日志批量事件失败: {}", e);
+        }
+    });
+    let reader_game_log = game_log.queue();
+    let (reader_done, drained) = mpsc::channel();
     let _ = thread::Builder::new()
         .name(format!("mc-session-reader-{}", sid))
-        .spawn(move || run_pty_reader(reader_app, sid, master, reader_flag, reader_redactor));
+        .spawn(move || {
+            run_pty_reader(
+                reader_app,
+                sid,
+                master,
+                reader_flag,
+                reader_redactor,
+                spawned,
+                reader_tail,
+                reader_game_log,
+            );
+            let _ = reader_done.send(());
+        });
 
     // 回收进程（期间后台线程仍在转发游戏日志；用户停止/进程退出都会让 wait 返回）
     let wait_result = child.wait();
-    let killed = b.cancel.load(Ordering::Relaxed);
-    let abnormal_exit = matches!(&wait_result, Ok(status) if !status.success());
-    // 仅当「异常退出」且日志中出现运行时版本过低特征时，才归因为版本不兼容
-    let incompatible = abnormal_exit && runtime_too_old.load(Ordering::Relaxed);
-    let (code, message) = match &wait_result {
-        Ok(status) => {
-            if killed {
-                (
-                    Some(status.exit_code() as i32),
-                    "已停止（由用户终止）".to_string(),
-                )
-            } else if status.success() {
-                (Some(0), "Minecraft 已正常退出".to_string())
-            } else if incompatible {
-                let requirement =
-                    java::required_java(&b.content.id, Some(b.content.java_version.major_version));
-                (
-                    Some(status.exit_code() as i32),
-                    format!(
-                        "Minecraft 因 Java 版本不兼容而退出：该实例需要 Java {} 或更高版本，当前运行时版本过低。请在「设置 → Java 管理」中更换运行时后重试。",
-                        requirement.major
-                    ),
-                )
-            } else {
-                (
-                    Some(status.exit_code() as i32),
-                    format!("（如需其他人帮助请上传日志）Minecraft 异常退出：{}", status),
-                )
+    let stopped = {
+        let mut reg = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = reg.get_mut(&sid) {
+            handle.pid = None;
+            handle.reaped = true;
+            let mut killer = handle.killer.lock().unwrap_or_else(|e| e.into_inner());
+            if wait_result.is_err() {
+                if let Some(killer) = killer.as_mut() {
+                    let _ = killer.kill();
+                }
             }
+            *killer = None;
         }
-        Err(e) => (Some(-1), format!("等待 Minecraft 退出失败: {}", e)),
+        b.cancel.load(Ordering::Relaxed)
     };
-    // 进程退出消息也统一脱敏，避免任何异常文本（如带令牌的报错）进入状态事件。
-    let message = redactor.redact(&message);
+    let status = match wait_result {
+        Ok(status) => status,
+        Err(e) => {
+            let message = redactor.redact(&format!("无法确认 Minecraft 的退出状态: {e}"));
+            // 先把已入队的游戏日志冲刷完，再发送系统日志与错误状态事件。
+            game_log.finish();
+            syslog(format!("[进程] {message}"));
+            emit_state(app, sid, "error", pid, None, Some(message));
+            return;
+        }
+    };
+    let exit_reason = classify_exit(stopped, status.success());
+    // portable-pty 0.8 的 exit_code() 对 SIG* 合成 1；信号终止不要显示成真实退出码。
+    let code = actual_exit_code(&status);
+    // 让读取线程把退出前剩余的行送进最终批次；ConPTY 未必给 EOF，因此只等一个短窗口。
+    let drain_budget = if exit_reason == ExitReason::Crashed { 300 } else { 80 };
+    let _ = drained.recv_timeout(Duration::from_millis(drain_budget));
+    let incompatible = exit_reason == ExitReason::Crashed && runtime_too_old.load(Ordering::Relaxed);
+    let diagnosis = (exit_reason == ExitReason::Crashed).then(|| {
+        // 只在锁内复制有界尾部，报告读取和解析不持有 PTY 锁。
+        let lines = tail.lock().map(|tail| tail.lines.clone()).unwrap_or_default();
+        let status_text = status.to_string();
+        crash::collect(
+            &b.game_dir,
+            &crash_baseline,
+            code,
+            status_text.strip_prefix("Terminated by "),
+            false,
+            lines,
+        )
+    });
+    let message = match exit_reason {
+        ExitReason::Stopped => "已停止（由用户终止）".to_string(),
+        ExitReason::Normal => "Minecraft 已正常退出".to_string(),
+        ExitReason::Crashed if incompatible => {
+            let requirement =
+                java::required_java(&b.content.id, Some(b.content.java_version.major_version));
+            format!("可能是 Java 运行时版本过低：此实例需要 Java {} 或更高版本。请在「设置 → Java 管理」中检查运行时。", requirement.major)
+        }
+        ExitReason::Crashed => "Minecraft 异常退出".to_string(),
+    };
+    // 退出事件之前冲刷最后一批游戏日志；join 只等待发布线程，不等待可能卡住的 PTY 读取线程。
+    game_log.finish();
     syslog(format!("[进程] {}", message));
     if incompatible {
         emit_toast(app, "error", "Java 版本不兼容", message.clone());
     }
-    emit_state(app, sid, "exited", pid, code, Some(message));
+    publish_state(app, SessionStatePayload {
+        session_id: sid,
+        status: "exited".to_string(),
+        pid,
+        exit_code: code,
+        exit_reason: Some(exit_reason),
+        diagnosis,
+        message: Some(message),
+    });
+}
+
+fn classify_exit(stopped: bool, success: bool) -> ExitReason {
+    match (stopped, success) {
+        (true, _) => ExitReason::Stopped,
+        (false, true) => ExitReason::Normal,
+        (false, false) => ExitReason::Crashed,
+    }
+}
+
+fn actual_exit_code(status: &portable_pty::ExitStatus) -> Option<i32> {
+    (!status.to_string().starts_with("Terminated by ")).then(|| status.exit_code() as i32)
+}
+
+const DIAGNOSTIC_TAIL_BYTES: usize = 128 * 1024;
+
+#[derive(Default)]
+struct DiagnosticTail {
+    lines: VecDeque<String>,
+    bytes: usize,
+}
+
+impl DiagnosticTail {
+    fn push(&mut self, line: &str) {
+        let mut start = line.len().saturating_sub(DIAGNOSTIC_TAIL_BYTES - 1);
+        while !line.is_char_boundary(start) {
+            start += 1;
+        }
+        let line = &line[start..];
+        self.bytes += line.len() + 1;
+        while self.bytes > DIAGNOSTIC_TAIL_BYTES || self.lines.len() >= 512 {
+            if let Some(removed) = self.lines.pop_front() {
+                self.bytes -= removed.len() + 1;
+            }
+        }
+        self.lines.push_back(line.to_string());
+    }
 }
 
 /// 后台读取 PTY master 并转发游戏日志，直到 EOF/出错（尽力而为）。
@@ -938,6 +1111,9 @@ fn run_pty_reader(
     master: Box<dyn portable_pty::MasterPty + Send>,
     runtime_too_old: Arc<AtomicBool>,
     redactor: Redactor,
+    spawned: Instant,
+    tail: Arc<Mutex<DiagnosticTail>>,
+    game_log: Arc<GameLogQueue>,
 ) {
     let mut stream = match master.try_clone_reader() {
         Ok(r) => r,
@@ -953,14 +1129,31 @@ fn run_pty_reader(
         if looks_like_runtime_too_old(&line) && !runtime_too_old.swap(true, Ordering::Relaxed) {
             tracing::warn!(session_id = sid, "检测到 Java 运行时版本不兼容的报错");
         }
-        emit_log(&app, sid, line, "game");
+        if let Ok(mut tail) = tail.lock() {
+            tail.push(&line);
+        }
+        // 展示行在发布器内按单行上限截断；崩溃诊断尾部保留完整脱敏行。
+        game_log.push(line);
     };
     let mut assembler = OutAssembler::default();
     let mut chunk = [0u8; 4096];
+    let mut first_read = true;
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => break, // EOF：子进程侧已关闭
             Ok(n) => {
+                if first_read {
+                    first_read = false;
+                    emit_log(
+                        &app,
+                        sid,
+                        format!(
+                            "[耗时] 进程创建后 {} ms 收到首批终端输出",
+                            spawned.elapsed().as_millis()
+                        ),
+                        "system",
+                    );
+                }
                 assembler.push(&chunk[..n], &mut on_line);
             }
             Err(_) => break,
@@ -983,6 +1176,14 @@ struct OutAssembler {
 
 impl OutAssembler {
     fn push(&mut self, chunk: &[u8], emit: &mut dyn FnMut(String)) {
+        const MAX_PENDING_BYTES: usize = 256 * 1024;
+        if self.pending.len().saturating_add(chunk.len()) > MAX_PENDING_BYTES {
+            self.pending.clear();
+            emit("[启动器] 已跳过过长的终端日志事件".into());
+            if chunk.len() > MAX_PENDING_BYTES {
+                return;
+            }
+        }
         self.pending.extend_from_slice(chunk);
         self.drain(emit);
     }
@@ -1068,10 +1269,50 @@ fn emit_plain_lines(bytes: &[u8], emit: &mut dyn FnMut(String)) {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_auth_core, looks_like_runtime_too_old, prepare_launch_auth, AuthType, GameProfile,
-        LaunchAuth, OutAssembler,
+        actual_exit_code, build_auth_core, classify_exit, looks_like_runtime_too_old,
+        prepare_launch_auth, AuthType, DiagnosticTail, ExitReason, GameProfile, LaunchAuth,
+        OutAssembler, DIAGNOSTIC_TAIL_BYTES,
     };
     use crate::launcher::redact::Redactor;
+
+    #[test]
+    fn exit_classification_distinguishes_stop_and_real_failure() {
+        use portable_pty::ExitStatus;
+        assert_eq!(classify_exit(false, true), ExitReason::Normal);
+        assert_eq!(classify_exit(true, false), ExitReason::Stopped);
+        assert_eq!(classify_exit(false, false), ExitReason::Crashed);
+        assert_eq!(actual_exit_code(&ExitStatus::with_exit_code(0)), Some(0));
+        assert_eq!(actual_exit_code(&ExitStatus::with_exit_code(1)), Some(1));
+        assert_eq!(actual_exit_code(&ExitStatus::with_signal("Killed")), None);
+    }
+
+    #[test]
+    fn diagnostic_tail_bounds_line_count_and_keeps_utf8_suffix() {
+        let mut tail = DiagnosticTail::default();
+        for _ in 0..600 {
+            tail.push("early");
+        }
+        assert_eq!(tail.lines.len(), 512);
+        tail.push(&format!("{}末尾", "日".repeat(DIAGNOSTIC_TAIL_BYTES)));
+        assert!(tail.bytes <= DIAGNOSTIC_TAIL_BYTES);
+        assert_eq!(tail.lines.len(), 1);
+        assert!(tail.lines[0].ends_with("末尾"));
+    }
+
+    #[test]
+    fn assembler_recovers_after_an_oversized_unclosed_event() {
+        let mut assembler = OutAssembler::default();
+        let mut lines = Vec::new();
+        let mut emit = |line| lines.push(line);
+        assembler.push(b"<log4j:Event logger=\"example\">", &mut emit);
+        for _ in 0..65 {
+            assembler.push(&[b'x'; 4096], &mut emit);
+        }
+        assembler.push(b"next line\n", &mut emit);
+        assert!(assembler.pending.is_empty());
+        assert!(lines.iter().any(|line| line.contains("过长")));
+        assert_eq!(lines.last().map(String::as_str), Some("next line"));
+    }
 
     fn test_profile(auth_type: AuthType, uuid: &str, custom_skin: bool) -> GameProfile {
         GameProfile {

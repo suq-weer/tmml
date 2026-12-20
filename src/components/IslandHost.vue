@@ -12,6 +12,8 @@ import {
   useNotificationStore, ensureTaskListenersReady, disposeTaskListeners, type NotificationItem,
 } from '../libs/notifications';
 import RunningDaemonPanel from "./running/RunningDaemonPanel.vue";
+import GameCrashDetails from "./running/GameCrashDetails.vue";
+import GamePerformanceStrip from "./running/GamePerformanceStrip.vue";
 import RunningPill from "./running/RunningPill.vue";
 import {
   EASE_EMPHASIZED,
@@ -1001,15 +1003,6 @@ watch(
   },
 );
 
-watch(
-  () => logs.value.length,
-  () => {
-    if (phase.value !== "open") return;
-    const area = panelEl.value?.querySelector<HTMLElement>(".log-body");
-    if (area) area.scrollTop = area.scrollHeight;
-  },
-);
-
 function onResize() {
   vp.w = window.innerWidth;
   vp.h = window.innerHeight;
@@ -1101,7 +1094,16 @@ onBeforeUnmount(() => {
           @collapse="queueCollapse"
           @stop="onStop"
           @destroy="onDestroy"
-        />
+        >
+          <template v-if="contentSession.status === 'running'" #perf="{ session }">
+            <GamePerformanceStrip :session-id="session.backendSessionId ?? null" :sampling="phase === 'open'" />
+          </template>
+          <template #crash="{ session, diagnosis, exitReason, exitKind }">
+            <GameCrashDetails :diagnosis="diagnosis" :exit-reason="exitReason"
+              :exit-kind="exitKind" :exit-code="session.exitCode" compact />
+            <GamePerformanceStrip detail :sampling="false" />
+          </template>
+        </RunningDaemonPanel>
         </div>
       </div>
     </section>

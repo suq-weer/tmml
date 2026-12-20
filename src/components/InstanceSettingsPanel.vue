@@ -145,7 +145,7 @@ function onDeleteClosed() {
 async function manageJava() {
   if (await beforeLeave()) { emit('collapse'); void router.push('/settings/java'); }
 }
-defineExpose({ beforeLeave, launch, requestDelete, canLaunch, canDelete, launching });
+defineExpose({ beforeLeave, launch, canLaunch, launching });
 </script>
 <template>
   <mdui-tabs class="instance-tabs" :value="section" variant="primary" placement="top-start" @change="changeSection">
@@ -168,6 +168,9 @@ defineExpose({ beforeLeave, launch, requestDelete, canLaunch, canDelete, launchi
             </template>
           </div>
           <div class="save-row"><mdui-button :loading="saving" :disabled="locked || !dirty" @click="save">保存修改</mdui-button><mdui-button variant="text" :disabled="locked || !dirty" @click="discard">撤销修改</mdui-button><span role="status">{{ dirty ? '有未保存的修改' : status }}</span></div>
+          <div v-if="item.id === 'identity'" class="delete-row">
+            <mdui-button class="danger-button" variant="text" :disabled="!canDelete" @click="requestDelete">删除实例</mdui-button>
+          </div>
         </template>
       </template>
     </mdui-tab-panel>
@@ -183,10 +186,12 @@ defineExpose({ beforeLeave, launch, requestDelete, canLaunch, canDelete, launchi
 .instance-tabs { flex: 1; min-height: 0; width: 100%; }
 .instance-tabs::part(container) { background: transparent; }
 mdui-tab { flex-shrink: 0; }
-.state-panel { height: 100%; min-height: 0; }
+.state-panel { flex: 1 1 0; min-height: 0; overflow: hidden; }
 .settings-panel { height: 100%; overflow-y: auto; box-sizing: border-box; padding: 16px 0; }
 .error { color: rgb(var(--mdui-color-error)); overflow-wrap: anywhere; }
 .instance-path { margin: 0 0 12px; color: rgb(var(--mdui-color-on-surface-variant)); overflow-wrap: anywhere; }
 .runtime-picker { margin-top: 16px; }
 .save-row { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
+.delete-row { margin-top: 24px; padding-top: 12px; border-top: 1px solid rgb(var(--mdui-color-outline-variant)); }
+.danger-button { --mdui-color-primary: var(--mdui-color-error); }
 </style>
