@@ -4,9 +4,43 @@ on:
   push:
     branches:
       - main
+    tags:
+      - 'v*'
+
+concurrency:
+  group: publish-${{ github.ref }}
 
 jobs:
+  draft-release:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      release-id: ${{ steps.release.outputs.id }}
+    steps:
+      - name: Create or reuse a draft release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          release=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" |
+            jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) | [.id, .draft] | @tsv')
+          if [[ -z "$release" ]]; then
+            release=$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$TAG" -f name="TMM Launcher $TAG" -F draft=true -F generate_release_notes=true --jq '[.id, .draft] | @tsv')
+          fi
+          read -r id draft <<< "$release"
+          if [[ ! "$id" =~ ^[0-9]+$ || "$draft" != true ]]; then
+            echo "Expected a draft release for $TAG; refusing to update a published release." >&2
+            exit 1
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
   publish-tauri:
+    needs: draft-release
+    if: ${{ !cancelled() && (needs.draft-release.result == 'success' || needs.draft-release.result == 'skipped') }}
     permissions:
       contents: write
     strategy:
@@ -46,7 +80,10 @@ jobs:
         run: bun install
 
       - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
+          releaseId: ${{ needs.draft-release.outputs.release-id }}
           uploadWorkflowArtifacts: true
           args: ${{ matrix.args }}
 
@@ -80,3 +117,11 @@ jobs:
             src-tauri/target/release/bundle/pkg/*.pkg.tar.zst
             src-tauri/target/release/bundle/pkg/PKGBUILD
           if-no-files-found: error
+
+      - name: Attach Arch Linux package to the draft
+        if: matrix.platform == 'ubuntu-22.04' && needs.draft-release.outputs.release-id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: gh release upload "$TAG" src-tauri/target/release/bundle/pkg/*.pkg.tar.zst --clobber
