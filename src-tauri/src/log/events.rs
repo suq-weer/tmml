@@ -15,7 +15,7 @@ use tracing::field::{Field, Visit};
 /// 审核通过的静态消息文本（全字面量，不含任何运行时数据）。
 pub const SAFE_MESSAGES: &[&str] = &[
     // 启动器自身
-    "Too Many Minecraft Launcher is starting...",
+    "TMM Launcher is starting...",
     "启动器日志设置已更新",
     "启动器日志清理完成",
     "程序发生崩溃",

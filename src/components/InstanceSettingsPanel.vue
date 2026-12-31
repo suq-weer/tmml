@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed, onScopeDispose, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
+import InstanceInstalledPanel from './InstanceInstalledPanel.vue';
+import { ADDON_INSTANCE_KEY, addon_context_to_query } from '../libs/addon_wizard';
+import { UPGRADE_PATH_KEY, UPGRADE_VERSION_KEY } from '../libs/content_upgrade';
+import type { InstalledCategory, InstalledEntry } from '../libs/instance_installed';
 import JavaRuntimePicker from './JavaRuntimePicker.vue';
 import SchemaFormCard from './cards/SchemaFormCard.vue';
 import { LAUNCH_SCHEMA, DISPLAY_SCHEMA } from '../libs/global_config';
@@ -8,6 +12,8 @@ import { flatten_fields, validate_field, type FormSchema } from '../libs/form_sc
 import { delete_instance, get_instance, update_instance, type InstanceInfo, type InstanceConfig } from '../libs/instance';
 import { invalidateInstalledInstances } from '../libs/installed_instances';
 import '@mdui/icons/coffee.js';
+import '@mdui/icons/inventory-2.js';
+import '@mdui/icons/settings.js';
 import '@mdui/icons/play-circle.js';
 import '@mdui/icons/tune.js';
 import '@mdui/icons/badge.js';
@@ -29,14 +35,16 @@ const instance = ref<InstanceInfo | null>(null);
 const form = ref<InstanceType<typeof SchemaFormCard> | null>(null);
 const formRevision = ref(0);
 const values = ref<Record<string, unknown>>({});
-const section = ref('state');
+type Destination = 'state' | 'settings' | 'installed';
+const destination = ref<Destination>('state');
+const section = ref('identity');
 const loading = ref(false);
 const saving = ref(false);
 const error = ref('');
 const status = ref('');
 const dirty = ref(false);
-const nav = [{ id: 'state', label: '实例状态', icon: 'monitor-heart' }, { id: 'identity', label: '实例信息', icon: 'badge' }, { id: 'java', label: 'Java 运行时', icon: 'coffee' }, { id: 'launch', label: '启动与运行', icon: 'play-circle' }, { id: 'display', label: '显示与游戏', icon: 'tune' }];
-const identitySchema: FormSchema = { sections: [{ title: '实例信息', fields: [{ kind: 'text', key: 'name', label: '显示名称', required: true, full: true, desc: '修改显示名称，实例目录与标识保持稳定。' }] }] };
+const nav = [{ id: 'identity', label: '实例与信息', icon: 'badge' }, { id: 'java', label: 'Java 运行时', icon: 'coffee' }, { id: 'launch', label: '启动与运行', icon: 'play-circle' }, { id: 'display', label: '显示与游戏', icon: 'tune' }];
+const identitySchema: FormSchema = { sections: [{ title: '实例与信息', fields: [{ kind: 'text', key: 'name', label: '显示名称', required: true, full: true, desc: '修改显示名称，实例目录与标识保持稳定。' }] }] };
 const javaSchema: FormSchema = { sections: [{ title: 'Java 运行时', fields: [{ kind: 'text', key: 'javaPath', label: 'Java 可执行文件路径', full: true, desc: '可以输入路径或从已安装运行时中选择；留空使用全局默认。' }] }] };
 function instanceSchema(source: FormSchema): FormSchema {
   return { sections: source.sections.map(s => ({ ...s, desc: '仅修改当前实例；留空时使用全局默认值。', fields: s.fields.map(f => ({ ...f, key: f.key.replace(/^default(.)/, (_, c: string) => c.toLowerCase()), label: f.label.replace(/^默认/, ''), desc: f.desc?.replace(/新建实例时的默认/g, '此实例的') })) })) };
@@ -62,6 +70,18 @@ async function load(id = props.session.instance.id) {
 watch(() => props.session.instance.id, id => { void load(id); }, { immediate: true });
 onScopeDispose(() => { request++; });
 function update(partial: Record<string, unknown>) { values.value = { ...values.value, ...partial }; dirty.value = true; status.value = ''; }
+function changeDestination(event: Event) {
+  if (event.target !== event.currentTarget) return;
+  const rail = event.currentTarget as HTMLElement & { value?: Destination };
+  if (!rail.value) return;
+  if (rail.value === destination.value) return;
+  if (locked.value || deleting.value || (form.value && !form.value.validate())) {
+    error.value = form.value?.firstError() ?? '请等待当前操作完成';
+    rail.value = destination.value;
+    return;
+  }
+  destination.value = rail.value;
+}
 function changeSection(event: Event) {
   if (event.target !== event.currentTarget) return;
   const tabs = event.currentTarget as HTMLElement & { value: string };
@@ -108,14 +128,14 @@ async function save(): Promise<boolean> {
 async function beforeLeave() {
   if (locked.value || deleting.value) return false;
   const allowed = !dirty.value || await save();
-  if (!allowed && section.value === 'state') section.value = 'identity';
+  if (!allowed) destination.value = 'settings';
   return allowed;
 }
 async function launch() {
   if (!canLaunch.value || !await beforeLeave() || !instance.value) return;
   launching.value = true;
-  try { await launch_backend({ ...instance.value, icon: props.session.instance.icon }); section.value = 'state'; }
-  catch (e) { error.value = `启动失败：${String(e)}`; section.value = 'identity'; }
+  try { await launch_backend({ ...instance.value, icon: props.session.instance.icon }); destination.value = 'state'; }
+  catch (e) { error.value = `启动失败：${String(e)}`; destination.value = 'settings'; }
   finally { launching.value = false; }
 }
 function requestDelete() {
@@ -145,36 +165,60 @@ function onDeleteClosed() {
 async function manageJava() {
   if (await beforeLeave()) { emit('collapse'); void router.push('/settings/java'); }
 }
+async function downloadContent(routeName: string) {
+  if (!await beforeLeave()) return;
+  emit('collapse');
+  void router.push({ name: routeName });
+}
+async function upgradeContent(entry: InstalledEntry, category: InstalledCategory) {
+  const kind = category === 'mods' ? 'mod' : category === 'resourcepacks' ? 'resourcepack' : category === 'shaderpacks' ? 'shader' : null;
+  const remote = entry.remote;
+  if (!kind || entry.locked || !remote?.updateVersionId || !await beforeLeave()) return;
+  emit('collapse');
+  void router.push({ path: '/addon/version', query: {
+    ...addon_context_to_query({ source: remote.source, kind, projectId: remote.projectId, title: remote.title, iconUrl: remote.iconUrl ?? '', author: remote.authors.join(', ') }),
+    [ADDON_INSTANCE_KEY]: props.session.instance.id,
+    [UPGRADE_PATH_KEY]: entry.path, [UPGRADE_VERSION_KEY]: remote.updateVersionId,
+  } });
+}
 defineExpose({ beforeLeave, launch, canLaunch, launching });
 </script>
 <template>
-  <mdui-tabs class="instance-tabs" :value="section" variant="primary" placement="top-start" @change="changeSection">
-    <mdui-tab v-for="item in nav" :key="item.id" :value="item.id" :disabled="locked">
-      <component :is="`mdui-icon-${item.icon}`" slot="icon" />{{ item.label }}
-    </mdui-tab>
-    <mdui-tab-panel slot="panel" value="state" class="state-panel"><slot name="state" /></mdui-tab-panel>
-    <mdui-tab-panel v-for="item in nav.filter(n => n.id !== 'state')" :key="item.id" slot="panel" :value="item.id" class="settings-panel">
-      <template v-if="section === item.id">
-        <p v-if="loading">正在读取实例配置…</p>
-        <p v-if="error" class="error" role="alert">{{ error }}</p>
-        <mdui-button v-if="!loading && !instance" @click="load()">重新读取</mdui-button>
-        <template v-if="!loading && instance">
-          <p class="instance-path">Minecraft {{ instance.versionId }} · {{ instance.path }}</p>
-          <div :inert="locked">
-            <SchemaFormCard :ref="el => form = el as InstanceType<typeof SchemaFormCard> | null" :key="`${instance.id}-${section}-${formRevision}`" :schema="schema" :title="title" :model-value="values" subtitle="保存后应用到此实例；收起或切换 Island 时也会保存" @update:model-value="update" />
-            <template v-if="section === 'java'">
-              <JavaRuntimePicker class="runtime-picker" instance-mode :model-value="String(values.javaPath ?? '')" @update:model-value="path => { update({ javaPath: path }); formRevision++; }" />
-              <mdui-button variant="text" @click="manageJava">管理或下载 Java</mdui-button>
-            </template>
-          </div>
-          <div class="save-row"><mdui-button :loading="saving" :disabled="locked || !dirty" @click="save">保存修改</mdui-button><mdui-button variant="text" :disabled="locked || !dirty" @click="discard">撤销修改</mdui-button><span role="status">{{ dirty ? '有未保存的修改' : status }}</span></div>
-          <div v-if="item.id === 'identity'" class="delete-row">
-            <mdui-button class="danger-button" variant="text" :disabled="!canDelete" @click="requestDelete">删除实例</mdui-button>
-          </div>
+  <div class="instance-navigation">
+    <mdui-navigation-rail contained divider alignment="start" :value="destination" aria-label="实例导航" @change="changeDestination">
+      <mdui-navigation-rail-item value="state"><mdui-icon-monitor-heart slot="icon" />实例状态</mdui-navigation-rail-item>
+      <mdui-navigation-rail-item value="settings"><mdui-icon-settings slot="icon" />设置</mdui-navigation-rail-item>
+      <mdui-navigation-rail-item value="installed"><mdui-icon-inventory-2 slot="icon" />实例内容</mdui-navigation-rail-item>
+    </mdui-navigation-rail>
+    <section v-show="destination === 'state'" class="state-panel" aria-label="实例状态"><slot name="state" /></section>
+    <mdui-tabs v-if="destination === 'settings'" class="instance-tabs" :value="section" variant="primary" placement="top-start" @change="changeSection">
+      <mdui-tab v-for="item in nav" :key="item.id" :value="item.id" :disabled="locked">
+        <component :is="`mdui-icon-${item.icon}`" slot="icon" />{{ item.label }}
+      </mdui-tab>
+      <mdui-tab-panel v-for="item in nav" :key="item.id" slot="panel" :value="item.id" class="settings-panel">
+        <template v-if="section === item.id">
+          <p v-if="loading">正在读取实例配置…</p>
+          <p v-if="error" class="error" role="alert">{{ error }}</p>
+          <mdui-button v-if="!loading && !instance" @click="load()">重新读取</mdui-button>
+          <template v-if="!loading && instance">
+            <p class="instance-path">Minecraft {{ instance.versionId }} · {{ instance.path }}</p>
+            <div :inert="locked">
+              <SchemaFormCard :ref="el => form = el as InstanceType<typeof SchemaFormCard> | null" :key="`${instance.id}-${section}-${formRevision}`" :schema="schema" :title="title" :model-value="values" subtitle="保存后应用到此实例；收起或切换 Island 时也会保存" @update:model-value="update" />
+              <template v-if="section === 'java'">
+                <JavaRuntimePicker class="runtime-picker" instance-mode :model-value="String(values.javaPath ?? '')" @update:model-value="path => { update({ javaPath: path }); formRevision++; }" />
+                <mdui-button variant="text" @click="manageJava">管理或下载 Java</mdui-button>
+              </template>
+            </div>
+            <div class="save-row"><mdui-button :loading="saving" :disabled="locked || !dirty" @click="save">保存修改</mdui-button><mdui-button variant="text" :disabled="locked || !dirty" @click="discard">撤销修改</mdui-button><span role="status">{{ dirty ? '有未保存的修改' : status }}</span></div>
+            <div v-if="item.id === 'identity'" class="delete-row">
+              <mdui-button class="danger-button" variant="text" :disabled="!canDelete" @click="requestDelete">删除实例</mdui-button>
+            </div>
+          </template>
         </template>
-      </template>
-    </mdui-tab-panel>
-  </mdui-tabs>
+      </mdui-tab-panel>
+    </mdui-tabs>
+    <InstanceInstalledPanel v-if="destination === 'installed'" :instance-id="session.instance.id" class="installed-panel" @download="downloadContent" @upgrade="upgradeContent" />
+  </div>
   <mdui-dialog :open="deleting" headline="删除实例？" :close-on-overlay-click="!deleteBusy" :close-on-esc="!deleteBusy" @close="!deleteBusy && (deleting = false)" @closed="onDeleteClosed">
     <p>将永久删除「{{ instance?.name }}」的实例目录，包括存档、模组与专属配置。此操作无法撤销。</p>
     <p v-if="deleteError" class="error" role="alert">{{ deleteError }}</p>
@@ -183,7 +227,9 @@ defineExpose({ beforeLeave, launch, canLaunch, launching });
   </mdui-dialog>
 </template>
 <style scoped>
-.instance-tabs { flex: 1; min-height: 0; width: 100%; }
+.instance-navigation { position: relative; display: flex; flex: 1; min-height: 0; min-width: 0; }
+.instance-navigation > mdui-navigation-rail { position: static; box-sizing: border-box; flex: 0 0 81px; padding-inline: 8px; overflow-y: auto; background: transparent; }
+.instance-tabs, .state-panel, .installed-panel { flex: 1; min-width: 0; min-height: 0; margin-inline-start: 12px; }
 .instance-tabs::part(container) { background: transparent; }
 mdui-tab { flex-shrink: 0; }
 .state-panel { flex: 1 1 0; min-height: 0; overflow: hidden; }
@@ -194,4 +240,8 @@ mdui-tab { flex-shrink: 0; }
 .save-row { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
 .delete-row { margin-top: 24px; padding-top: 12px; border-top: 1px solid rgb(var(--mdui-color-outline-variant)); }
 .danger-button { --mdui-color-primary: var(--mdui-color-error); }
+@media (max-width: 600px) {
+  .instance-navigation > mdui-navigation-rail { flex-basis: 64px; padding-inline: 3px; }
+  .instance-tabs, .state-panel, .installed-panel { margin-inline-start: 8px; }
+}
 </style>

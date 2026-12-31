@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use super::{
     ContentDependency, ContentFile, ContentHit, ContentKind, ContentPage, ContentSource,
-    ContentVersion, InstallFile,
+    ContentVersion, InstallFile, ResourceProjectProfile,
 };
 use crate::downloader::sources;
 
@@ -99,6 +99,44 @@ struct SearchHit {
 struct RawProject {
     #[serde(default)]
     icon_url: Option<String>,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    project_type: String,
+    #[serde(default)]
+    categories: Vec<String>,
+    #[serde(default)]
+    gallery: Vec<RawGallery>,
+    #[serde(default)]
+    team: Option<String>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+struct RawGallery {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    raw_url: Option<String>,
+    #[serde(default)]
+    featured: bool,
+    #[serde(default)]
+    ordering: u64,
+}
+
+#[derive(Deserialize, Debug, Default)]
+struct RawTeamMember {
+    #[serde(default)]
+    user: Option<RawTeamUser>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+struct RawTeamUser {
+    #[serde(default)]
+    username: String,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -316,6 +354,102 @@ pub async fn project_icon_url(project_id: &str) -> Result<Option<String>> {
         .await
         .with_context(|| format!("获取项目 {} 信息失败", project_id))?;
     Ok(normalize_icon(raw.icon_url))
+}
+
+const LOADER_TAGS: &[&str] = &[
+    "fabric",
+    "forge",
+    "neoforge",
+    "quilt",
+    "paper",
+    "purpur",
+    "spigot",
+    "bukkit",
+    "folia",
+    "velocity",
+    "waterfall",
+    "bungeecord",
+    "sponge",
+    "liteloader",
+    "modloader",
+    "rift",
+    "datapack",
+];
+
+fn project_url(project_type: &str, slug_or_id: &str) -> String {
+    let section = match project_type {
+        "mod" => "mod",
+        "resourcepack" => "resourcepack",
+        "shader" => "shader",
+        "modpack" => "modpack",
+        "plugin" => "plugin",
+        "datapack" => "datapack",
+        other => other,
+    };
+    format!("https://modrinth.com/{section}/{slug_or_id}")
+}
+
+/// 项目展示资料：作者（团队成员，失败时为调用方回退）、分类标签、预览图与官网地址。
+pub async fn project_profile(project_id: &str) -> Result<ResourceProjectProfile> {
+    let url = format!("{}/project/{}", API, encode(project_id));
+    let raw: RawProject = sources::fetch_json(&url, &headers())
+        .await
+        .with_context(|| format!("获取项目 {} 信息失败", project_id))?;
+    let id = if raw.id.is_empty() {
+        project_id.to_string()
+    } else {
+        raw.id.clone()
+    };
+    let slug = if raw.slug.trim().is_empty() {
+        id.clone()
+    } else {
+        raw.slug.trim().to_string()
+    };
+    let mut authors: Vec<String> = Vec::new();
+    if let Some(team) = raw.team.as_deref().filter(|t| !t.trim().is_empty()) {
+        let team_url = format!("{}/team/{}/members", API, encode(team));
+        match sources::fetch_json::<Vec<RawTeamMember>>(&team_url, &headers()).await {
+            Ok(members) => {
+                for member in members {
+                    if let Some(name) = member
+                        .user
+                        .map(|u| u.username.trim().to_string())
+                        .filter(|n| !n.is_empty())
+                    {
+                        if !authors.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
+                            authors.push(name);
+                        }
+                    }
+                }
+            }
+            Err(error) => tracing::warn!("获取 Modrinth 团队 {} 成员失败: {:#}", team, error),
+        }
+    }
+    let mut gallery = raw.gallery;
+    gallery.sort_by_key(|g| (!g.featured, g.ordering));
+    let preview_url = gallery
+        .iter()
+        .find_map(|g| non_empty(g.raw_url.clone()).or_else(|| non_empty(g.url.clone())));
+    let tags: Vec<String> = raw
+        .categories
+        .iter()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty() && !LOADER_TAGS.iter().any(|l| l.eq_ignore_ascii_case(c)))
+        .collect();
+    Ok(ResourceProjectProfile {
+        id,
+        slug: slug.clone(),
+        title: if raw.title.trim().is_empty() {
+            slug.clone()
+        } else {
+            raw.title.trim().to_string()
+        },
+        icon_url: normalize_icon(raw.icon_url),
+        preview_url,
+        authors,
+        tags,
+        url: project_url(raw.project_type.trim(), &slug),
+    })
 }
 
 /// 读取单个版本详情

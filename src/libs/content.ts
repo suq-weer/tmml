@@ -362,17 +362,29 @@ export function resolve_content_dependencies(params: {
   });
 }
 
+/** 资源升级请求：主文件替换实例内已有的旧文件。 */
+export interface ContentUpgradeRequest {
+  /** 旧条目相对实例目录的 POSIX 路径（如 mods/old.jar） */
+  path: string;
+  /** 本次主文件的新文件名（纯文件名） */
+  filename: string;
+  /** 本次主文件所属的远程版本 id */
+  versionId: string;
+}
+
 export function install_content(params: {
   instanceId: string;
   kind: ContentKind;
   files: InstallFile[];
   installId: string;
+  upgrade?: ContentUpgradeRequest | null;
 }): Promise<string> {
   return invoke<string>("install_content", {
     instanceId: params.instanceId,
     kind: params.kind,
     files: params.files,
     installId: params.installId,
+    upgrade: params.upgrade ?? null,
   });
 }
 

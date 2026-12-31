@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use super::{
     ContentDependency, ContentFile, ContentHit, ContentKind, ContentPage, ContentSource,
-    ContentVersion, InstallFile,
+    ContentVersion, InstallFile, ResourceProjectProfile,
 };
 use crate::downloader::sources;
 
@@ -44,6 +44,8 @@ struct Project {
     download_count: f64,
     categories: Vec<Named>,
     date_modified: String,
+    #[serde(default)]
+    screenshots: Vec<Screenshot>,
     // Latest files are only a subset, not a claim of all compatible game versions.
 }
 #[derive(Deserialize, Default)]
@@ -55,6 +57,12 @@ struct Named {
 #[serde(default)]
 struct Logo {
     url: Option<String>,
+}
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Screenshot {
+    url: Option<String>,
+    thumbnail_url: Option<String>,
 }
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -323,6 +331,79 @@ pub async fn project_icon_url(project_id: &str) -> Result<Option<String>> {
     let id = numeric_id(project_id)?;
     let response: Response<Project> = sources::fetch_json(&format!("{API}/mods/{id}"), &[]).await?;
     Ok(response.data.logo.and_then(|l| clean(l.url)))
+}
+
+fn project_site_url(kind: ContentKind, slug: &str, id: u64) -> String {
+    let section = match kind {
+        ContentKind::Mod => "mc-mods",
+        ContentKind::Modpack => "modpacks",
+        ContentKind::Resourcepack => "texture-packs",
+        ContentKind::Shader => "shaders",
+        ContentKind::Map => "worlds",
+    };
+    let slug = if slug.trim().is_empty() {
+        id.to_string()
+    } else {
+        slug.trim().to_string()
+    };
+    format!("https://www.curseforge.com/minecraft/{section}/{slug}")
+}
+
+fn class_kind(class_id: Option<u32>) -> ContentKind {
+    match class_id {
+        Some(12) => ContentKind::Resourcepack,
+        Some(6552) => ContentKind::Shader,
+        Some(4471) => ContentKind::Modpack,
+        Some(17) => ContentKind::Map,
+        _ => ContentKind::Mod,
+    }
+}
+
+fn project_page_url(project: &Project) -> String {
+    project_site_url(class_kind(project.class_id), &project.slug, project.id)
+}
+
+/// 项目展示资料：作者、分类标签、图标、首张截图与站内规范项目主页。
+pub async fn project_profile(project_id: &str) -> Result<ResourceProjectProfile> {
+    let id = numeric_id(project_id)?;
+    let response: Response<Project> = sources::fetch_json(&format!("{API}/mods/{id}"), &[])
+        .await
+        .with_context(|| format!("获取 CurseForge 项目 {id} 信息失败"))?;
+    let project = response.data;
+    if project.id != id {
+        bail!("CurseForge 返回的项目 ID 不匹配");
+    }
+    let url = project_page_url(&project);
+    let authors: Vec<String> = project
+        .authors
+        .into_iter()
+        .map(|a| a.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let tags: Vec<String> = project
+        .categories
+        .into_iter()
+        .map(|c| c.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let preview_url = project.screenshots.into_iter().find_map(|shot| {
+        clean(shot.url).or_else(|| clean(shot.thumbnail_url))
+    });
+    let slug = project.slug.trim().to_string();
+    Ok(ResourceProjectProfile {
+        id: project.id.to_string(),
+        slug,
+        title: if project.name.trim().is_empty() {
+            project.id.to_string()
+        } else {
+            project.name.trim().to_string()
+        },
+        icon_url: project.logo.and_then(|l| clean(l.url)),
+        preview_url,
+        authors,
+        tags,
+        url,
+    })
 }
 fn install_folder(class_id: Option<u32>) -> Result<&'static str> {
     match class_id {
@@ -649,5 +730,34 @@ mod tests {
         assert!(queue.is_empty());
         enqueue(&version, false, true, &mut queue).unwrap();
         assert!(queue.iter().all(|(_, required)| !required));
+    }
+
+    #[test]
+    fn project_profile_url_is_canonical_and_ignores_foreign_links() {
+        let cases = [
+            (6, "mc-mods"),
+            (4471, "modpacks"),
+            (12, "texture-packs"),
+            (6552, "shaders"),
+            (17, "worlds"),
+        ];
+        for (class_id, section) in cases {
+            let project: Project = serde_json::from_str(&format!(
+                r#"{{"id":42,"classId":{class_id},"slug":"demo","links":{{"websiteUrl":"https://github.com/example/repo"}}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                project_page_url(&project),
+                format!("https://www.curseforge.com/minecraft/{section}/demo")
+            );
+        }
+        let project: Project = serde_json::from_str(
+            r#"{"id":7,"slug":"","links":{"websiteUrl":"https://discord.example/invite"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            project_page_url(&project),
+            "https://www.curseforge.com/minecraft/mc-mods/7"
+        );
     }
 }

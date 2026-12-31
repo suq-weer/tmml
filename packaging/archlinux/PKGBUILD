@@ -1,8 +1,8 @@
 # Repackage the Debian bundle produced by Tauri; no application rebuild is needed.
-# Copy the bundle here as too-many-minecraft-launcher.deb, then run:
+# Copy the bundle here as tmml.deb, then run:
 #   makepkg --geninteg >> PKGBUILD
 #   makepkg --nodeps
-pkgname=too-many-minecraft-launcher
+pkgname=tmml
 pkgver=0.1.0
 pkgrel=1
 pkgdesc='A Tauri Minecraft Launcher'

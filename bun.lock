@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "too-many-minecraft-launcher",
+      "name": "tmml",
       "dependencies": {
         "@fltsci/tauri-plugin-tracing": "^0.3.4",
         "@mdui/icons": "^1.0.4",

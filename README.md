@@ -1,6 +1,8 @@
 <img align=center src="./archive/screenshot_20260923.png"></img>
 
-<h1 align=center>Too Many Minecraft Launcher</h1>
+<h1 align=center>TMM Launcher</h1>
+
+<p align="center"><strong>简体中文</strong> · <a href="./README.en.md">English</a></p>
 
 <p align=center><sub><del><b>🥵<i>Minecraft 启动器真的太多啦~！</i></b></del></sub></p>
 
@@ -43,10 +45,10 @@
 
 ## Linux PKG 分发
 
-GitHub Actions 的 Ubuntu 构建会在原有 Linux 产物之外，额外生成 Arch Linux x86_64 的 `.pkg.tar.zst` 安装包。下载 workflow 的 `too-many-minecraft-launcher-linux-x86_64-pkg` artifact，解压后运行：
+GitHub Actions 的 Ubuntu 构建会在原有 Linux 产物之外，额外生成 Arch Linux x86_64 的 `.pkg.tar.zst` 安装包。下载 workflow 的 `tmml-linux-x86_64-pkg` artifact，解压后运行：
 
 ```sh
-sudo pacman -U ./too-many-minecraft-launcher-*.pkg.tar.zst
+sudo pacman -U ./tmml-*.pkg.tar.zst
 ```
 
 打包配方位于 `packaging/archlinux/PKGBUILD`，复用 Tauri 构建的 Debian 包，并从包内读取版本号。若要在 Arch Linux 上本地打包，先用 `bun run tauri build --bundles deb` 生成 Debian 包，再运行：
@@ -54,7 +56,7 @@ sudo pacman -U ./too-many-minecraft-launcher-*.pkg.tar.zst
 ```sh
 mkdir -p src-tauri/target/release/bundle/pkg
 cp packaging/archlinux/PKGBUILD src-tauri/target/release/bundle/pkg/
-cp src-tauri/target/release/bundle/deb/*.deb src-tauri/target/release/bundle/pkg/too-many-minecraft-launcher.deb
+cp src-tauri/target/release/bundle/deb/*.deb src-tauri/target/release/bundle/pkg/tmml.deb
 cd src-tauri/target/release/bundle/pkg
 makepkg --geninteg >> PKGBUILD
 makepkg --nodeps

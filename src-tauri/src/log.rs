@@ -113,7 +113,7 @@ pub fn init_logger() {
     info!(" / / / _ \\/ _ \\    / /|_/ / _ `/ _ \\/ // /  / /|_/ / /__/ /__    /_/ ");
     info!("/_/  \\___/\\___/   /_/  /_/\\_,_/_//_/\\_, /  /_/  /_/\\___/____/   (_)  ");
     info!("                                   /___/                             ");
-    info!("Too Many Minecraft Launcher is starting...")
+    info!("TMM Launcher is starting...")
 }
 
 // | Tauri 命令 |

@@ -25,8 +25,10 @@ const props = withDefaults(
     loader?: string;
     /** 是否按游戏版本 / 加载器过滤（无目标实例的整合包场景关闭） */
     filter?: boolean;
+    /** 资源升级：只允许选择该版本，其余条目禁用（避免改选造成跨项目替换） */
+    lockId?: string;
   }>(),
-  { gameVersion: "", loader: "", filter: true },
+  { gameVersion: "", loader: "", filter: true, lockId: "" },
 );
 
 const emit = defineEmits<{ (e: "select", version: ContentVersion): void }>();
@@ -56,6 +58,15 @@ async function load(): Promise<void> {
     versions.value = list;
     // 默认选中第一条可下载版本；保留不可下载项以展示授权/手动下载原因。
     const available = list.filter(version => version.files.length > 0 && !version.downloadUnavailableReason);
+    // 资源升级：只选中并通知指定的候选版本；缺失时保持未选中，由调用方给出错误。
+    if (props.lockId) {
+      const locked = available.find(version => version.id === props.lockId);
+      if (locked) {
+        selected_id.value = locked.id;
+        emit("select", locked);
+      }
+      return;
+    }
     const first = available.find(version => version.id === props.selectedId) ?? available[0];
     if (first) {
       selected_id.value = first.id;
@@ -71,8 +82,13 @@ async function load(): Promise<void> {
 
 function choose(version: ContentVersion): void {
   if (!version.files.length || version.downloadUnavailableReason) return;
+  if (props.lockId && version.id !== props.lockId) return;
   selected_id.value = version.id;
   emit("select", version);
+}
+
+function is_locked_out(version: ContentVersion): boolean {
+  return !!props.lockId && version.id !== props.lockId;
 }
 
 /** 依赖声明的中文说明 */
@@ -92,7 +108,7 @@ function dependency_label(type: string): string {
 }
 
 watch(
-  () => [props.source, props.kind, props.projectId, props.gameVersion, props.loader, props.filter],
+  () => [props.source, props.kind, props.projectId, props.gameVersion, props.loader, props.filter, props.lockId],
   load,
 );
 
@@ -136,7 +152,7 @@ defineExpose({ reload: load });
         type="button"
         class="version-item"
         :class="{ active: version.id === selected_id }"
-        :disabled="!version.files.length || !!version.downloadUnavailableReason"
+        :disabled="!version.files.length || !!version.downloadUnavailableReason || is_locked_out(version)"
         @click="choose(version)"
       >
         <div class="line-main">
@@ -173,6 +189,9 @@ defineExpose({ reload: load });
 
         <div v-if="version.downloadUnavailableReason || !version.files.length" class="unavailable-reason">
           {{ version.downloadUnavailableReason || "该版本未提供自动下载文件，请前往来源网站手动下载。" }}
+        </div>
+        <div v-else-if="is_locked_out(version)" class="unavailable-reason">
+          资源升级只能使用指定的候选版本
         </div>
 
         <div class="line-file">

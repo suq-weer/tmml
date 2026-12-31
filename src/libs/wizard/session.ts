@@ -75,7 +75,9 @@ export function provideWizardSession(steps: InstallStepMeta[], submittedPath: st
     if (index < 1) return;
     const missing = steps.slice(0, index).find(step => !session.completedSteps.includes(step.path));
     // Modpacks intentionally enter content version selection without an existing target.
-    if (missing && !(kind === "content" && route.query.kind === "modpack" && index === 1)) {
+    // Resource upgrades enter directly from the instance content list with the old path + target version.
+    const upgrade_entry = kind === "content" && index === 1 && !!text(route.query.upgradePath) && !!text(route.query.upgradeVersion);
+    if (missing && !(kind === "content" && route.query.kind === "modpack" && index === 1) && !upgrade_entry) {
       session.error = "请先完成前面的安装选项";
       void router.replace({ path: missing.path, query: route.query });
     }

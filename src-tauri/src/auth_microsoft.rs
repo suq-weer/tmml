@@ -73,7 +73,7 @@ static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(HTTP_TIMEOUT)
         .user_agent(format!(
-            "too-many-minecraft-launcher/{}",
+            "tmml/{}",
             env!("CARGO_PKG_VERSION")
         ))
         .build()

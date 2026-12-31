@@ -474,7 +474,8 @@ pub async fn apply(
     }
     let targets: Vec<_> = pack
         .files
-        .into_iter()
+        .iter()
+        .cloned()
         .filter(|f| f.env.client.as_deref() != Some("unsupported"))
         .collect();
     let total_bytes = targets.iter().map(|f| f.file_size).sum();
@@ -498,6 +499,8 @@ pub async fn apply(
         result?;
     }
     progress.emit(String::new(), 0, 0, 0, true, false);
+    let mut owned_paths = pack_file_paths(&pack.files);
+    owned_paths.extend(override_content_paths(&pack.bytes, &pack.prefixes));
     extract_overrides(
         app,
         game_dir,
@@ -507,6 +510,10 @@ pub async fn apply(
         install_id,
         &cancel,
     )?;
+    // 记录整合包来源：此后 mods / resourcepacks 默认锁定，只有用户经启动器主动
+    // 安装的 mods 才解锁。历史整合包由 instance 模块的图标标记保守识别。
+    crate::instance::mark_modpack_installed(game_dir, &owned_paths)
+        .context("记录整合包来源失败")?;
     if let Err(e) = cancelable(
         Some(&cancel),
         install_icon(game_dir, pack.source, &pack.project_id),
@@ -623,6 +630,31 @@ fn extract_overrides(
     }
     progress.emit(String::new(), 0, 0, 0, true, false);
     Ok(())
+}
+
+/// 整合包显式下载清单里的内容相对路径（含客户端不安装的文件，标记后仅对落盘条目生效）。
+fn pack_file_paths(files: &[ModpackFile]) -> Vec<String> {
+    files.iter().map(|f| f.path.clone()).collect()
+}
+
+/// 整合包覆盖层里的 mods / resourcepacks / shaderpacks 相对路径（只取文件，跳过目录）。
+fn override_content_paths(bytes: &[u8], prefixes: &[String]) -> Vec<String> {
+    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        if let Some(rel) = override_rel(entry.name(), prefixes) {
+            paths.push(rel.replace('\\', "/"));
+        }
+    }
+    paths
 }
 #[cfg(test)]
 mod tests {

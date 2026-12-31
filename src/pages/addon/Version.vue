@@ -16,12 +16,20 @@ import {
   type AddonPlan,
 } from "../../libs/addon_wizard";
 import {
+  content_plan_key,
+  upgrade_target_path,
+  upgrade_context_from_query,
+  upgrade_version_problem,
+  validate_upgrade_path,
+} from "../../libs/content_upgrade";
+import {
   type ContentKind,
   type ContentVersion,
   type InstanceSummary,
   type InstallFile,
   content_kind_meta,
   format_size,
+  get_content_version,
   list_instances_detailed,
   resolve_content_dependencies,
   get_modpack_metadata,
@@ -32,32 +40,37 @@ import { useNotificationStore } from "../../libs/notifications";
 
 import { handoffModpackSession, useWizardSession } from "../../libs/wizard/session";
 const session = useWizardSession();
-const set_addon_plan = (value: AddonPlan | null) => {
-  session.addonPlan = value;
-  session.planTarget = `${context.value?.source}:${context.value?.projectId}:${instance_id.value}`;
-};
 const route = useRoute();
 const router = useRouter();
 const { pushNotification } = useNotificationStore();
 
 const context = computed(() => addon_context_from_query(route.query));
-const is_modpack = computed(() => context.value?.kind === "modpack");
-const kind_label = computed(() =>
-  context.value ? content_kind_meta(context.value.kind).label : "内容",
-);
-
 const instance_id = computed(() => {
   const value = route.query[ADDON_INSTANCE_KEY];
   if (typeof value === "string") return value;
   if (Array.isArray(value) && typeof value[0] === "string") return value[0];
   return "";
 });
+const upgrade = computed(() => upgrade_context_from_query(route.query));
+const is_upgrade = computed(() => !!upgrade.value);
+const plan_key = computed(() =>
+  content_plan_key(context.value?.source ?? "", context.value?.projectId ?? "", instance_id.value, upgrade.value),
+);
+const set_addon_plan = (value: AddonPlan | null) => {
+  session.addonPlan = value;
+  session.planTarget = plan_key.value;
+};
+
+const is_modpack = computed(() => context.value?.kind === "modpack");
+const kind_label = computed(() =>
+  context.value ? content_kind_meta(context.value.kind).label : "内容",
+);
 
 const instance = ref<InstanceSummary | null>(null);
 const loading_instance = ref(!is_modpack.value);
 const instance_error = ref("");
 
-const restored = session.planTarget === `${context.value?.source}:${context.value?.projectId}:${instance_id.value}` ? session.addonPlan : null;
+const restored = session.planTarget === plan_key.value ? session.addonPlan : null;
 const selected_version = ref<ContentVersion | null>(restored?.version ?? null);
 const main_file = ref<InstallFile | null>(restored?.main ?? null);
 const dependencies = ref<InstallFile[]>(restored?.dependencies ?? []);
@@ -65,6 +78,7 @@ const excluded = ref<Set<string>>(new Set(restored?.excluded));
 const resolving = ref(false);
 const resolve_error = ref("");
 const modpack_metadata = ref<ModpackMetadata | null>(null);
+const upgrade_error = ref("");
 let selection_serial = 0;
 
 /** 目标实例的筛选条件：有加载器按加载器过滤，纯净版则不限制 */
@@ -89,6 +103,37 @@ async function load_instance(): Promise<void> {
   } catch (e) {
     instance_error.value = String(e);
   } finally { loading_instance.value = false; }
+}
+
+/** 资源升级：精确取回指定候选版本并校验路径/项目/适配/可下载性；只允许该版本。 */
+async function load_upgrade_candidate(): Promise<void> {
+  const request = upgrade.value;
+  const ctx = context.value;
+  if (!request || !ctx) return;
+  upgrade_error.value = "";
+  const path_problem = validate_upgrade_path(request.path, ctx.kind);
+  if (path_problem) {
+    upgrade_error.value = path_problem;
+    return;
+  }
+  if (!instance.value) {
+    upgrade_error.value = "目标实例不存在";
+    return;
+  }
+  resolving.value = true;
+  try {
+    const version = await get_content_version(ctx.source, request.versionId);
+    const problem = upgrade_version_problem(version, ctx.projectId, ctx.kind, instance.value);
+    if (problem) {
+      upgrade_error.value = problem;
+      return;
+    }
+    await on_select(version);
+  } catch (e) {
+    upgrade_error.value = String(e);
+  } finally {
+    resolving.value = false;
+  }
 }
 
 /** 由一个版本记录构造主文件的安装项 */
@@ -136,6 +181,13 @@ function apply_dependencies(list: InstallFile[]): void {
 }
 
 async function on_select(version: ContentVersion): Promise<void> {
+  if (is_upgrade.value && upgrade.value && version.id !== upgrade.value.versionId) {
+    pushNotification({
+      level: "warning",
+      title: "资源升级只能使用指定的候选版本",
+    });
+    return;
+  }
   if (session.planReady && session.addonPlan?.version.id === version.id && selected_version.value?.id === version.id) return;
   const serial = ++selection_serial;
   session.planReady = false;
@@ -225,6 +277,10 @@ const modpack_loader = computed(() => modpack_metadata.value?.loader ?? "");
 
 const allow_next = computed(() => {
   if (!selected_version.value || !context.value) return false;
+  if (is_upgrade.value) {
+    if (upgrade_error.value) return false;
+    if (!upgrade.value || selected_version.value.id !== upgrade.value.versionId) return false;
+  }
   if (is_modpack.value) return !resolving.value && !!modpack_metadata.value && !resolve_error.value;
   if (!main_file.value || resolving.value || resolve_error.value) return false;
   return selected_files.value.length > 0;
@@ -287,7 +343,10 @@ async function before_next(): Promise<boolean> {
   return false;
 }
 
-onMounted(load_instance);
+onMounted(async () => {
+  await load_instance();
+  if (is_upgrade.value) await load_upgrade_candidate();
+});
 onUnmounted(() => { ++selection_serial; });
 </script>
 
@@ -330,6 +389,34 @@ onUnmounted(() => { ++selection_serial; });
         </div>
       </mdui-card>
 
+      <mdui-card v-if="is_upgrade && upgrade" variant="outlined" class="upgrade-card">
+        <div class="upgrade-head">
+          <mdui-icon-warning class="upgrade-icon"></mdui-icon-warning>
+          <div>
+            <p class="upgrade-title">升级已有文件</p>
+            <sub class="upgrade-desc">
+              将替换实例内的 <code>{{ upgrade.path }}</code>
+              <template v-if="selected_version && main_file">
+                → <code>{{ upgrade_target_path(upgrade.path, main_file.filename) }}</code>
+                （{{ selected_version.versionNumber || selected_version.name }}）
+              </template>
+            </sub>
+          </div>
+        </div>
+        <sub class="upgrade-note">
+          仅下载校验成功后才会替换旧文件；下载、校验或取消失败时旧文件保持不变。
+          新文件保留旧文件所在的目录。
+        </sub>
+      </mdui-card>
+
+      <mdui-card v-if="upgrade_error" variant="outlined" class="warn-card">
+        <mdui-icon-warning class="warn-icon"></mdui-icon-warning>
+        <div>
+          <p class="warn-title">无法升级该文件</p>
+          <sub class="warn-desc">{{ upgrade_error }}</sub>
+        </div>
+      </mdui-card>
+
       <section class="chunk">
         <div class="chunk-head">
           <h3>{{ is_modpack ? "选择整合包版本" : "选择版本" }}</h3>
@@ -353,6 +440,7 @@ onUnmounted(() => { ++selection_serial; });
           :game-version="filter_game_version"
           :loader="filter_loader"
           :filter="!is_modpack"
+          :lock-id="upgrade?.versionId ?? ''"
           @select="on_select"
         />
       </section>
@@ -400,7 +488,7 @@ onUnmounted(() => { ++selection_serial; });
 
         <section v-else-if="selected_version" class="chunk">
           <div class="chunk-head">
-            <h3>待安装文件</h3>
+            <h3>{{ is_upgrade ? "待升级文件" : "待安装文件" }}</h3>
             <sub class="chunk-hint">
               已选 {{ selected_files.length }} 个文件 · 合计
               {{ format_size(selected_size) }}
@@ -416,10 +504,16 @@ onUnmounted(() => { ++selection_serial; });
               <div class="file-text">
                 <p class="file-title">{{ main_file?.title ?? "主文件" }}</p>
                 <sub class="file-sub">
-                  {{ main_file?.filename }} · {{ format_size(main_file?.size ?? 0) }}
+                  <template v-if="is_upgrade && upgrade">
+                    {{ upgrade.path }} → {{ main_file?.filename }} ·
+                    {{ format_size(main_file?.size ?? 0) }}
+                  </template>
+                  <template v-else>
+                    {{ main_file?.filename }} · {{ format_size(main_file?.size ?? 0) }}
+                  </template>
                 </sub>
               </div>
-              <span class="file-tag must">主文件</span>
+              <span class="file-tag must">{{ is_upgrade ? "升级主文件" : "主文件" }}</span>
             </div>
 
             <template v-if="dependencies.length > 0">
@@ -545,6 +639,46 @@ onUnmounted(() => { ++selection_serial; });
 
 .warn-desc {
   color: rgb(var(--mdui-color-on-surface-variant));
+}
+
+.upgrade-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.85rem 1.1rem;
+  border-color: rgb(var(--mdui-color-primary));
+}
+
+.upgrade-head {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.upgrade-icon {
+  font-size: 1.6rem;
+  color: rgb(var(--mdui-color-primary));
+}
+
+.upgrade-title {
+  margin: 0;
+  font-weight: 600;
+}
+
+.upgrade-desc {
+  color: rgb(var(--mdui-color-on-surface-variant));
+  overflow-wrap: anywhere;
+}
+
+.upgrade-desc code {
+  padding: 0.1rem 0.3rem;
+  border-radius: var(--mdui-shape-corner-extra-small);
+  background-color: rgba(var(--mdui-color-surface-variant), 0.55);
+}
+
+.upgrade-note {
+  color: rgb(var(--mdui-color-on-surface-variant));
+  overflow-wrap: anywhere;
 }
 
 .chunk {

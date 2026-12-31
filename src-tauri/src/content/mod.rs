@@ -7,6 +7,7 @@
 
 pub mod curseforge;
 pub mod install;
+pub mod match_instance;
 pub mod modpack;
 pub mod modrinth;
 
@@ -145,6 +146,19 @@ pub struct ContentPage {
     pub total_hits: u64,
     /// 是否还有下一页（供无感滚动判断是否继续加载）
     pub has_more: bool,
+}
+
+/// 远程项目展示资料（实例已安装内容匹配用）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceProjectProfile {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub icon_url: Option<String>,
+    pub preview_url: Option<String>,
+    pub authors: Vec<String>,
+    pub tags: Vec<String>,
+    pub url: String,
 }
 
 /// 某个版本可下载的文件

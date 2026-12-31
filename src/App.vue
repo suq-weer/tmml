@@ -146,7 +146,7 @@ onMounted(async () => {
     >
       <img class="mc-avatar" :src="avatar_src" alt="avatar" />
       <mdui-top-app-bar-title>
-        Too Many Minecraft Launcher
+        TMM Launcher
         <mdui-card slot="label-large" class="label-large-content">
           <template v-if="has_profiles">
             <div class="label">

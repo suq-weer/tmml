@@ -12,6 +12,12 @@ import {
   plan_total_size,
 } from "../../libs/addon_wizard";
 import {
+  content_plan_key,
+  upgrade_context_from_query,
+  upgrade_target_path,
+  validate_upgrade_path,
+} from "../../libs/content_upgrade";
+import {
   type InstanceSummary,
   content_install_dir,
   content_kind_meta,
@@ -37,14 +43,18 @@ const instance_id = computed(() => {
   if (Array.isArray(value) && typeof value[0] === "string") return value[0];
   return "";
 });
+const upgrade = computed(() => upgrade_context_from_query(route.query));
+const is_upgrade = computed(() => !!upgrade.value);
+const plan_key = computed(() =>
+  content_plan_key(context.value?.source ?? "", context.value?.projectId ?? "", instance_id.value, upgrade.value),
+);
 
 const instance = ref<InstanceSummary | null>(null);
 const submitting = ref(false);
 
 const plan = computed(() => {
-  const key = `${context.value?.source}:${context.value?.projectId}:${instance_id.value}`;
   const value = session.addonPlan;
-  return session.planTarget === key && value?.version.id === route.query[ADDON_VERSION_KEY] ? value : null;
+  return session.planTarget === plan_key.value && value?.version.id === route.query[ADDON_VERSION_KEY] ? value : null;
 });
 const files = computed(() =>
   plan.value ? plan_selected_files(plan.value) : [],
@@ -53,11 +63,32 @@ const total_size = computed(() => (plan.value ? plan_total_size(plan.value) : 0)
 const install_dir = computed(() =>
   context.value ? content_install_dir(context.value.kind) : null,
 );
+const upgrade_problem = computed(() => {
+  const request = upgrade.value;
+  const ctx = context.value;
+  if (!request || !ctx) return null;
+  const path_problem = validate_upgrade_path(request.path, ctx.kind);
+  if (path_problem) return path_problem;
+  if (plan.value && plan.value.version.id !== request.versionId) return "升级版本与所选版本不一致";
+  return null;
+});
+const upgrade_target = computed(() =>
+  upgrade.value && plan.value
+    ? upgrade_target_path(upgrade.value.path, plan.value.main.filename)
+    : "",
+);
 
 
 
 const ready = computed(
-  () => !!context.value && !!plan.value && session.planReady && !!instance.value && files.value.length > 0 && !!instance_id.value,
+  () =>
+    !!context.value &&
+    !!plan.value &&
+    session.planReady &&
+    !!instance.value &&
+    files.value.length > 0 &&
+    !!instance_id.value &&
+    !upgrade_problem.value,
 );
 
 async function load_instance(): Promise<void> {
@@ -73,8 +104,13 @@ async function load_instance(): Promise<void> {
 async function submit_install(): Promise<void> {
   const ctx = context.value;
   if (!ctx) throw new Error("安装内容缺失");
+  const request = upgrade.value;
+  const main = plan.value?.main;
   session.taskId = await submitContentInstall({
     instanceId: instance_id.value, kind: ctx.kind, files: files.value,
+    ...(request && main
+      ? { upgrade: { path: request.path, filename: main.filename, versionId: main.versionId } }
+      : {}),
   });
 }
 
@@ -84,7 +120,7 @@ async function start(): Promise<boolean> {
     pushNotification({
       level: "warning",
       title: "安装信息不完整",
-      message: "请返回上一步重新选择版本与文件",
+      message: upgrade_problem.value || "请返回上一步重新选择版本与文件",
     });
     return false;
   }
@@ -117,13 +153,39 @@ onMounted(load_instance);
     </section>
 
     <template v-else>
+      <mdui-card v-if="is_upgrade && upgrade" variant="outlined" class="upgrade-card">
+        <div class="upgrade-head">
+          <mdui-icon-warning class="upgrade-icon"></mdui-icon-warning>
+          <div>
+            <div class="upgrade-title">升级预览</div>
+            <div class="upgrade-sub">
+              确认后先下载并校验新文件，成功后才替换旧文件；失败或取消时旧文件保持不变
+            </div>
+          </div>
+        </div>
+        <div class="rows">
+          <div class="row">
+            <span>旧文件</span>
+            <b><code>{{ upgrade.path }}</code></b>
+          </div>
+          <div class="row">
+            <span>替换为</span>
+            <b><code>{{ upgrade_target }}</code></b>
+          </div>
+        </div>
+      </mdui-card>
+
       <mdui-card variant="outlined" class="summary-card">
         <div class="card-head">
           <mdui-icon-task-alt class="card-icon"></mdui-icon-task-alt>
           <div>
-            <div class="card-title">安装预览</div>
+            <div class="card-title">{{ is_upgrade ? "升级摘要" : "安装预览" }}</div>
             <div class="card-sub">
-              提交后立即开始下载，进度可在通知中心实时查看并随时取消
+              {{
+                is_upgrade
+                  ? "提交后立即下载新文件，校验通过后替换旧文件；进度可在通知中心实时查看并随时取消"
+                  : "提交后立即开始下载，进度可在通知中心实时查看并随时取消"
+              }}
             </div>
           </div>
         </div>
@@ -171,6 +233,12 @@ onMounted(load_instance);
 
         <sub class="footnote">
           将写入的目录：<code>versions/{{ instance_id }}/{{ install_dir ?? "—" }}</code>
+        </sub>
+        <sub v-if="is_upgrade && upgrade" class="footnote">
+          升级替换旧文件：<code>{{ upgrade.path }}</code>
+          <template v-if="upgrade_target !== upgrade.path">
+            → <code>{{ upgrade_target }}</code>
+          </template>
         </sub>
       </mdui-card>
 
@@ -253,6 +321,40 @@ onMounted(load_instance);
 .card-title {
   font-size: var(--mdui-typescale-title-medium-size);
   font-weight: var(--mdui-typescale-title-medium-weight);
+}
+
+.upgrade-card {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-color: rgb(var(--mdui-color-primary));
+}
+
+.upgrade-head {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 1rem 1.25rem 0.25rem;
+}
+
+.upgrade-icon {
+  font-size: 1.75rem;
+  color: rgb(var(--mdui-color-primary));
+}
+
+.upgrade-title {
+  font-size: var(--mdui-typescale-title-medium-size);
+  font-weight: var(--mdui-typescale-title-medium-weight);
+}
+
+.upgrade-sub {
+  font-size: 0.8125rem;
+  color: rgb(var(--mdui-color-on-surface-variant));
+}
+
+.upgrade-card code,
+.footnote code {
+  overflow-wrap: anywhere;
 }
 
 .card-sub {

@@ -1,5 +1,5 @@
 [package]
-name = "too-many-minecraft-launcher"
+name = "tmml"
 version = "0.1.0"
 description = "A Tauri Minecraft Launcher."
 authors = ["Xiaosuoaa"]
@@ -56,6 +56,8 @@ base64 = "0.22"
 png = "0.17"
 md-5 = "0.10"
 tempfile = "3"
+toml = "0.8"
+semver = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3.6.3", features = [

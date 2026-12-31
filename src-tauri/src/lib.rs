@@ -8,6 +8,7 @@ pub mod config;
 pub mod content;
 pub mod downloader;
 pub mod instance;
+mod instance_browser;
 pub mod java;
 pub mod jdk;
 pub mod launcher;
@@ -599,12 +600,17 @@ async fn install_content(
     kind: content::ContentKind,
     files: Vec<content::InstallFile>,
     install_id: String,
+    upgrade: Option<content::install::ContentUpgrade>,
 ) -> Result<String, String> {
     if files.is_empty() || kind.install_dir().is_none() {
         return Err("没有可安装的内容文件".into());
     }
     for file in &files {
         content::install::sanitize_file_name(&file.filename).map_err(|e| e.to_string())?;
+    }
+    if let Some(request) = &upgrade {
+        content::install::validate_upgrade_request(&instance_id, kind, request, &files)
+            .map_err(|e| format!("{e:#}"))?;
     }
     let info = instance::get(&instance_id)
         .map_err(|e| e.to_string())?
@@ -629,6 +635,7 @@ async fn install_content(
             install_id,
             info,
             registration,
+            upgrade,
         )
         .await
         {
@@ -1117,6 +1124,14 @@ pub fn run() {
             get_profile_avatar,
             get_last_launched_instance,
             get_instance_icon,
+            instance_browser::list_instance_installed,
+            instance_browser::read_instance_screenshot,
+            instance_browser::open_instance_content_directory,
+            instance_browser::open_minecraft_directory,
+            instance_browser::get_instance_content_context,
+            content::match_instance::match_instance_resource,
+            instance_browser::delete_instance_resource,
+            instance_browser::open_instance_screenshot,
             launcher::launch_minecraft,
             launcher::stop_minecraft_session,
             performance::get_game_performance,

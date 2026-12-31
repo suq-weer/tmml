@@ -395,7 +395,7 @@ struct LoaderProbeLib {
     name: String,
 }
 
-/// 探测实例实际安装的模组加载器（`"fabric"` / `"neoforge"`；纯净原版返回 `None`）。
+/// 探测实例实际安装的模组加载器；纯净原版返回 `None`。
 ///
 /// 加载器安装后会把库签名合并写入 `versions/<dir>/<version_id>.json`，因此读取其中
 /// libraries 的名称即可判断，无需改动注册表 schema，对历史实例同样有效。
@@ -406,15 +406,286 @@ pub fn detect_loader(instance_id: &str) -> Option<String> {
         .join(format!("{}.json", info.version_id));
     let text = fs::read_to_string(path).ok()?;
     let probe: LoaderProbe = serde_json::from_str(&text).ok()?;
+    loader_from_libraries(&probe).map(str::to_owned)
+}
+
+fn loader_from_libraries(probe: &LoaderProbe) -> Option<&'static str> {
     for lib in &probe.libraries {
-        if lib.name.starts_with("net.fabricmc:fabric-loader") {
-            return Some("fabric".to_string());
-        }
-        if lib.name.starts_with("net.neoforged") {
-            return Some("neoforge".to_string());
+        let mut parts = lib.name.split(':');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("net.fabricmc"), Some("fabric-loader"), Some(_)) => return Some("fabric"),
+            (Some("org.quiltmc"), Some("quilt-loader"), Some(_)) => return Some("quilt"),
+            (Some("net.minecraftforge"), Some("forge"), Some(_)) => return Some("forge"),
+            (Some("net.neoforged"), Some("neoforge" | "forge"), Some(_)) => {
+                return Some("neoforge")
+            }
+            _ => {}
         }
     }
     None
+}
+
+#[test]
+fn loader_detection_uses_loader_artifact_coordinates() {
+    for (name, expected) in [
+        ("net.fabricmc:fabric-loader:0.16.0", Some("fabric")),
+        ("org.quiltmc:quilt-loader:0.28.0", Some("quilt")),
+        ("net.minecraftforge:forge:1.20.1-47.3.0", Some("forge")),
+        ("net.neoforged:neoforge:21.1.1", Some("neoforge")),
+        ("net.minecraftforge:mergetool:1.0", None),
+    ] {
+        let probe = LoaderProbe {
+            libraries: vec![LoaderProbeLib {
+                name: name.to_owned(),
+            }],
+        };
+        assert_eq!(loader_from_libraries(&probe), expected);
+    }
+}
+
+/// 实例内容来源记录：记录整合包安装与用户主动添加的路径。
+///
+/// 旧版本实例没有该文件时，仅以整合包安装时唯一写入的图标文件 `tmml_instance_icon.png`
+/// 作为「旧版整合包」的正向标记；没有任何标记的旧实例视为无法可靠判断，绝不默认锁住。
+pub const CONTENT_SOURCES_FILE: &str = "tmml_content_sources.json";
+const CONTENT_SOURCES_VERSION: u32 = 1;
+const MAX_CONTENT_SOURCES_BYTES: u64 = 4 * 1024 * 1024;
+static CONTENT_SOURCES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentSources {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub is_modpack: bool,
+    /// 整合包安装/覆盖写入的 mods、resourcepacks 相对路径（POSIX，如 `mods/foo.jar`）
+    #[serde(default)]
+    pub modpack_paths: Vec<String>,
+    /// 用户通过启动器主动安装而解锁的路径；与 modpack_paths 冲突时以用户为准
+    #[serde(default)]
+    pub user_paths: Vec<String>,
+}
+
+fn legacy_modpack_marker(game_dir: &Path) -> bool {
+    fs::symlink_metadata(game_dir.join(INSTANCE_ICON_FILE))
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+}
+
+/// 旧版整合包没有内容来源记录时的补充识别：只接受解压 mods/resourcepacks 后的 modpack
+/// 清单文件或明确的整合包安装标记文件，不把普通实例一概锁住。
+fn legacy_pack_manifest_marker(game_dir: &Path) -> bool {
+    let candidates = [
+        game_dir.join("modrinth.index.json"),
+        game_dir.join("manifest.json"),
+        game_dir.join("minecraftinstance.json"),
+        game_dir.join("tmml_modpack.json"),
+    ];
+    candidates.iter().any(|path| {
+        fs::symlink_metadata(path)
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false)
+    })
+}
+
+/// 规范化内容相对路径：必须是实例内 mods/ 或 resourcepacks/ 下的安全 POSIX 子路径。
+/// 拒绝绝对路径、反斜杠、盘符、NUL、空段与 `..`。
+pub fn normalize_content_path(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || raw.contains(':')
+    {
+        return None;
+    }
+    let segments: Vec<&str> = raw.split('/').collect();
+    if segments.len() < 2 || !matches!(segments[0], "mods" | "resourcepacks" | "shaderpacks") {
+        return None;
+    }
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
+fn is_provenance_path(path: &str) -> bool {
+    matches!(path.split('/').next(), Some("mods" | "resourcepacks"))
+}
+
+fn normalized_path_set(paths: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = paths
+        .into_iter()
+        .filter_map(|p| normalize_content_path(&p))
+        .filter(|p| is_provenance_path(p))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 读取实例目录下的来源记录。文件不存在或损坏时回退到旧版整合包标记；
+/// 普通旧实例（无图标标记）判定为 `is_modpack = false`，不会被锁住。
+pub fn read_content_sources_in(game_dir: &Path) -> ContentSources {
+    let path = game_dir.join(CONTENT_SOURCES_FILE);
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if !meta.file_type().is_symlink()
+            && meta.is_file()
+            && meta.len() <= MAX_CONTENT_SOURCES_BYTES
+        {
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Ok(mut sources) = serde_json::from_str::<ContentSources>(&text) {
+                    sources.version = CONTENT_SOURCES_VERSION;
+                    sources.modpack_paths = normalized_path_set(sources.modpack_paths);
+                    sources.user_paths = normalized_path_set(sources.user_paths);
+                    return sources;
+                }
+            }
+        }
+    }
+    // 旧实例只有图标这一处正向标记时按旧整合包保守锁定；没有任何标记的旧实例
+    // 属于无法可靠判断的情况，不视为整合包、也不默认锁住。
+    ContentSources {
+        version: CONTENT_SOURCES_VERSION,
+        is_modpack: legacy_modpack_marker(game_dir) || legacy_pack_manifest_marker(game_dir),
+        ..ContentSources::default()
+    }
+}
+
+fn write_content_sources_in(game_dir: &Path, sources: &ContentSources) -> Result<()> {
+    let meta = fs::symlink_metadata(game_dir)
+        .with_context(|| format!("实例目录不可用：{}", game_dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        bail!("实例目录不是普通目录");
+    }
+    let path = game_dir.join(CONTENT_SOURCES_FILE);
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!("内容来源记录不是普通文件");
+        }
+    }
+    let data = serde_json::to_vec_pretty(sources)?;
+    if data.len() as u64 > MAX_CONTENT_SOURCES_BYTES {
+        bail!("内容来源记录过大");
+    }
+    let temp = game_dir.join(format!(
+        ".tmml_content_sources.{}.{}.tmp",
+        std::process::id(),
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    ));
+    fs::write(&temp, &data).with_context(|| format!("写入内容来源记录失败：{}", temp.display()))?;
+    if let Err(error) = fs::rename(&temp, &path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("保存内容来源记录失败：{}", path.display()));
+    }
+    Ok(())
+}
+
+/// 判断某个已安装条目是否被整合包锁定：mods / resourcepacks 受保护；
+/// 只有用户主动安装的 mods（user_paths）解锁，resourcepacks 即便经启动器
+/// 手动添加也保持锁定；其它分类与非整合包实例一律不锁。
+pub fn content_path_locked(sources: &ContentSources, category: &str, path: &str) -> bool {
+    if !matches!(category, "mods" | "resourcepacks") || !sources.is_modpack {
+        return false;
+    }
+    if category == "mods" && sources.user_paths.iter().any(|p| p == path) {
+        return false;
+    }
+    true
+}
+
+/// 供替换/删除前校验：`path` 为相对实例目录的 POSIX 路径（如 `mods/foo.jar`）。
+pub fn is_locked_path(instance_id: &str, path: &str) -> Result<bool> {
+    let Some(normalized) = normalize_content_path(path) else {
+        return Ok(false);
+    };
+    let category = normalized.split('/').next().unwrap_or("");
+    let dir = game_dir(instance_id)?;
+    Ok(content_path_locked(
+        &read_content_sources_in(&dir),
+        category,
+        &normalized,
+    ))
+}
+
+pub fn is_modpack_instance(instance_id: &str) -> Result<bool> {
+    Ok(read_content_sources_in(&game_dir(instance_id)?).is_modpack)
+}
+
+/// 由整合包 apply 在实例目录写入来源记录；此时实例可能尚未注册，因此直接接收 game_dir。
+pub fn mark_modpack_installed(game_dir: &Path, paths: &[String]) -> Result<()> {
+    let _guard = CONTENT_SOURCES_LOCK
+        .lock()
+        .map_err(|e| anyhow!("内容来源记录锁失败：{e}"))?;
+    let mut sources = read_content_sources_in(game_dir);
+    sources.version = CONTENT_SOURCES_VERSION;
+    sources.is_modpack = true;
+    let mut modpack_paths = normalized_path_set(sources.modpack_paths);
+    // 整合包重装/覆盖只重置整合包刚写入的路径：用户主动加入的 mods 解锁记录
+    // 必须保留（除非同名路径被整合包重新覆盖），避免重装后丢失用户来源。
+    for raw in paths {
+        if let Some(path) = normalize_content_path(raw) {
+            if !is_provenance_path(&path) {
+                continue;
+            }
+            sources.user_paths.retain(|p| p != &path);
+            modpack_paths.push(path);
+        }
+    }
+    modpack_paths.sort();
+    modpack_paths.dedup();
+    sources.modpack_paths = modpack_paths;
+    write_content_sources_in(game_dir, &sources)
+}
+
+fn record_user_paths_in(game_dir: &Path, paths: &[String]) -> Result<()> {
+    let _guard = CONTENT_SOURCES_LOCK
+        .lock()
+        .map_err(|e| anyhow!("内容来源记录锁失败：{e}"))?;
+    let mut sources = read_content_sources_in(game_dir);
+    sources.version = CONTENT_SOURCES_VERSION;
+    for raw in paths {
+        if let Some(path) = normalize_content_path(raw) {
+            if !path.starts_with("mods/") {
+                continue;
+            }
+            sources.modpack_paths.retain(|p| p != &path);
+            sources.user_paths.push(path);
+        }
+    }
+    sources.user_paths.sort();
+    sources.user_paths.dedup();
+    write_content_sources_in(game_dir, &sources)
+}
+
+/// 普通内容安装成功后由 content/install.rs 调用：仅标记用户主动安装的 mods
+/// 路径（相对实例目录 POSIX，如 `mods/foo.jar`）为解锁；资源包在整合包里仍锁定，
+/// 整合包应用路径不得调用本函数。
+pub fn record_user_installed_paths(instance_id: &str, paths: &[String]) -> Result<()> {
+    get(instance_id)?.ok_or_else(|| anyhow!("实例 {} 不存在", instance_id))?;
+    record_user_paths_in(&game_dir(instance_id)?, paths)
+}
+
+/// 实例内容上下文：供前端列表中请求远程匹配、判断整合包来源时使用。
+#[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceContentContext {
+    pub game_version: String,
+    pub loader: Option<String>,
+    pub is_modpack: bool,
+}
+
+pub fn content_context(instance_id: &str) -> Result<InstanceContentContext> {
+    let info = get(instance_id)?.ok_or_else(|| anyhow!("实例 {} 不存在", instance_id))?;
+    Ok(InstanceContentContext {
+        game_version: info.version_id,
+        loader: detect_loader(instance_id),
+        is_modpack: is_modpack_instance(instance_id)?,
+    })
 }
 
 /// 实例摘要（附带加载器探测结果），供「附加项安装向导」选择目标实例
@@ -558,5 +829,174 @@ mod deletion_tests {
             .unwrap();
         assert!(delete_at("world", &fixture.0).is_err());
         assert!(fixture.0.join("assets/shared").exists());
+    }
+}
+
+#[cfg(test)]
+mod content_source_tests {
+    use super::*;
+
+    fn temp_game(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tmml-content-sources-{tag}-{}-{}",
+            std::process::id(),
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        fs::create_dir_all(dir.join("mods")).unwrap();
+        fs::create_dir_all(dir.join("resourcepacks")).unwrap();
+        dir
+    }
+
+    fn cleanup(dir: &Path) {
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn modpack_locks_mods_and_resourcepacks_but_user_mod_unlocks() {
+        let game = temp_game("lock");
+        mark_modpack_installed(
+            &game,
+            &["mods/pack.jar".into(), "resourcepacks/pack.zip".into()],
+        )
+        .unwrap();
+        record_user_paths_in(
+            &game,
+            &["mods/user.jar".into(), "resourcepacks/user.zip".into()],
+        )
+        .unwrap();
+        let sources = read_content_sources_in(&game);
+        assert!(sources.is_modpack);
+        assert!(!content_path_locked(&sources, "mods", "mods/user.jar"));
+        assert!(content_path_locked(&sources, "mods", "mods/pack.jar"));
+        // 资源包由整合包安装或用户手动加入都保持锁定
+        assert!(content_path_locked(
+            &sources,
+            "resourcepacks",
+            "resourcepacks/pack.zip"
+        ));
+        assert!(content_path_locked(
+            &sources,
+            "resourcepacks",
+            "resourcepacks/user.zip"
+        ));
+        assert!(!content_path_locked(
+            &sources,
+            "shaderpacks",
+            "shaderpacks/x.zip"
+        ));
+        cleanup(&game);
+    }
+
+    #[test]
+    fn plain_instance_is_never_locked() {
+        let game = temp_game("plain");
+        let sources = read_content_sources_in(&game);
+        assert!(!sources.is_modpack);
+        assert!(!content_path_locked(&sources, "mods", "mods/a.jar"));
+        assert!(!content_path_locked(
+            &sources,
+            "resourcepacks",
+            "resourcepacks/a.zip"
+        ));
+        // 普通旧实例安装用户 mod 只产生来源记录，不会变成整合包
+        record_user_paths_in(&game, &["mods/a.jar".into()]).unwrap();
+        let after = read_content_sources_in(&game);
+        assert!(!after.is_modpack);
+        assert!(!content_path_locked(&after, "mods", "mods/a.jar"));
+        cleanup(&game);
+    }
+
+    #[test]
+    fn legacy_icon_is_positive_modpack_marker_and_roundtrips() {
+        let game = temp_game("legacy");
+        fs::write(game.join(INSTANCE_ICON_FILE), b"png").unwrap();
+        let sources = read_content_sources_in(&game);
+        assert!(sources.is_modpack);
+        assert!(content_path_locked(&sources, "mods", "mods/a.jar"));
+        // 记录用户解锁后徽标文件不再影响判定，且来源记录保持
+        record_user_paths_in(&game, &["mods/a.jar".into()]).unwrap();
+        let after = read_content_sources_in(&game);
+        assert!(after.is_modpack);
+        assert!(!content_path_locked(&after, "mods", "mods/a.jar"));
+        cleanup(&game);
+    }
+
+    #[test]
+    fn normalize_content_path_rejects_unsafe_paths() {
+        for bad in [
+            "",
+            "/mods/a.jar",
+            "mods\\a.jar",
+            "../mods/a.jar",
+            "mods/../a.jar",
+            "mods//a.jar",
+            "mods/a\0.jar",
+            "C:mods/a.jar",
+            "saves/a",
+        ] {
+            assert!(normalize_content_path(bad).is_none(), "{bad:?}");
+        }
+        assert_eq!(
+            normalize_content_path("mods/a.jar").as_deref(),
+            Some("mods/a.jar")
+        );
+        assert_eq!(
+            normalize_content_path("resourcepacks/x/y.zip").as_deref(),
+            Some("resourcepacks/x/y.zip")
+        );
+        assert_eq!(
+            normalize_content_path("shaderpacks/s.zip").as_deref(),
+            Some("shaderpacks/s.zip")
+        );
+    }
+
+    #[test]
+    fn concurrent_source_updates_do_not_lose_records() {
+        let game = temp_game("concurrent");
+        let game_a = game.clone();
+        let game_b = game.clone();
+        let a = std::thread::spawn(move || {
+            for i in 0..40 {
+                record_user_paths_in(&game_a, &[format!("mods/a{}\u{2e}jar", i)]).unwrap();
+            }
+        });
+        let b = std::thread::spawn(move || {
+            for i in 0..40 {
+                record_user_paths_in(&game_b, &[format!("mods/b{}\u{2e}jar", i)]).unwrap();
+            }
+        });
+        a.join().unwrap();
+        b.join().unwrap();
+        let sources = read_content_sources_in(&game);
+        assert_eq!(sources.user_paths.len(), 80);
+        cleanup(&game);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_record_rejects_symlink_and_ignores_oversized() {
+        use std::os::unix::fs::symlink;
+        let game = temp_game("symlink");
+        let outside = temp_game("outside");
+        let target = outside.join("target.json");
+        fs::write(&target, b"{}").unwrap();
+        symlink(&target, game.join(CONTENT_SOURCES_FILE)).unwrap();
+        let loaded = read_content_sources_in(&game);
+        assert!(!loaded.is_modpack);
+        write_content_sources_in(
+            &game,
+            &ContentSources {
+                version: 1,
+                is_modpack: true,
+                ..ContentSources::default()
+            },
+        )
+        .unwrap_err();
+        fs::remove_file(game.join(CONTENT_SOURCES_FILE)).unwrap();
+        let big = vec![b'a'; (MAX_CONTENT_SOURCES_BYTES + 1) as usize];
+        fs::write(game.join(CONTENT_SOURCES_FILE), big).unwrap();
+        assert!(!read_content_sources_in(&game).is_modpack);
+        cleanup(&game);
+        cleanup(&outside);
     }
 }

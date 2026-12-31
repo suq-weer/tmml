@@ -1,5 +1,5 @@
 import { create_instance, type InstanceConfig, type LoaderRequest } from "../instance";
-import { install_content, type ContentKind, type InstallFile, type ModpackRequest } from "../content";
+import { install_content, type ContentKind, type ContentUpgradeRequest, type InstallFile, type ModpackRequest } from "../content";
 import { ensureTaskListenersReady, register_retry, useNotificationStore } from "../notifications";
 
 export interface InstanceInstallRequest {
@@ -13,6 +13,8 @@ export interface ContentInstallRequest {
   instanceId: string;
   kind: ContentKind;
   files: InstallFile[];
+  /** 资源升级：仅显式提供时才会替换旧文件，普通安装不携带 */
+  upgrade?: ContentUpgradeRequest | null;
 }
 /** Copy plain IPC data, never Vue proxies or page-owned mutable arrays. */
 export function requestSnapshot<T>(value: T): T {
